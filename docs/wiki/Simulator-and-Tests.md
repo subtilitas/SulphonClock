@@ -22,6 +22,8 @@ SANITIZE=1 tools/test.sh       # AddressSanitizer + UndefinedBehaviorSanitizer
 tools/coverage.py              # line coverage table
 tools/coverage.py --write      # update the block in README.md
 tools/coverage.py --check      # exit 1 on drift above 1 percentage point per row
+tools/wiki.sh out/wiki         # wiki pages plus screenshots
+tools/site.py out/wiki out/site  # the same as an HTML site
 ```
 
 Requirements: `make`, `g++` with C++17, `gcov`, the Arduino core and libraries from `tools/setup-arduino.sh`.
