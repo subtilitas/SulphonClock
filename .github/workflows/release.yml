@@ -1,0 +1,61 @@
+name: Release
+
+# A tag v* builds both firmware images, runs the tests and publishes a GitHub release with the images and checksums.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-${{ hashFiles('tools/setup-arduino.sh', 'tools/install-arduino-cli.sh') }}
+      - name: Install arduino-cli, core and libraries
+        run: |
+          tools/install-arduino-cli.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" tools/setup-arduino.sh
+      - name: Tests
+        run: tools/test.sh
+      - name: Build both boards
+        run: |
+          WARNINGS=all tools/build.sh c3
+          WARNINGS=all tools/build.sh es3c28p
+      - name: Collect images
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          mkdir dist
+          for b in c3 es3c28p; do
+            cp "build/$b/Sulphon-$b-full.bin" "dist/Sulphon-$tag-$b-full.bin"
+            cp "build/$b/Sulphon.ino.bin"     "dist/Sulphon-$tag-$b-app.bin"
+          done
+          (cd dist && sha256sum *.bin > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          {
+            echo "Firmware images for the ESP32-C3 SuperMini build (\`c3\`) and the LCDWIKI ES3C28P (\`es3c28p\`)."
+            echo
+            echo "- \`*-full.bin\`: flash offset 0x0 (bootloader, partition table, application)."
+            echo "- \`*-app.bin\`: flash offset 0x10000 (application only, settings stay)."
+            echo "- Built with \`OTA_PASSWORD\` = \`change-me\`."
+            echo "- The ES3C28P image is not run on hardware."
+            echo
+            echo "Changes: see CHANGELOG.md."
+          } > notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-images
+          path: dist
+          if-no-files-found: error
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Sulphon OS $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

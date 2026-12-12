@@ -1,0 +1,58 @@
+name: Docs
+
+# Builds the wiki (docs/wiki plus simulator screenshots) on every change and publishes it from main.
+# The repository's wiki must hold at least one page before the first run: GitHub creates the wiki
+# repository only when the first page is saved in the web interface.
+
+on:
+  push:
+    paths: ['docs/wiki/**', 'Sulphon/**', 'sim/**', 'tools/**', '.github/workflows/docs.yml']
+  pull_request:
+    paths: ['docs/wiki/**', 'Sulphon/**', 'sim/**', 'tools/**', '.github/workflows/docs.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  wiki:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-${{ hashFiles('tools/setup-arduino.sh', 'tools/install-arduino-cli.sh') }}
+      - name: Install arduino-cli, core and libraries
+        run: |
+          tools/install-arduino-cli.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" tools/setup-arduino.sh
+      - name: Assemble the wiki
+        run: tools/wiki.sh "$RUNNER_TEMP/wiki"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wiki
+          path: ${{ runner.temp }}/wiki
+          if-no-files-found: error
+      - name: Publish to the GitHub wiki
+        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" "$RUNNER_TEMP/wiki-repo" || {
+            echo "::error::The wiki repository does not exist. Create the first wiki page in the web interface, then re-run."; exit 1; }
+          cd "$RUNNER_TEMP/wiki-repo"
+          git rm -r -q --ignore-unmatch . >/dev/null
+          cp -r "$RUNNER_TEMP/wiki/." .
+          git add -A
+          if git diff --cached --quiet; then echo "wiki is current"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Publish docs/wiki of ${GITHUB_SHA}"
+          git push

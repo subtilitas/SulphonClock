@@ -8,4 +8,6 @@ arduino-cli config set board_manager.additional_urls "$url"
 arduino-cli core update-index
 arduino-cli core install esp32:esp32@2.0.12
 arduino-cli lib install "TFT_eSPI@2.5.43" "WiFiManager@2.0.17" "ArduinoJson@7.4.3"
-python3 -c "import serial" 2>/dev/null || pip install --quiet pyserial   # esptool of core 2.0.12 needs pyserial
+# esptool of core 2.0.12 needs pyserial
+python3 -c "import serial" 2>/dev/null || python3 -m pip install --quiet --user pyserial 2>/dev/null \
+  || python3 -m pip install --quiet --user --break-system-packages pyserial

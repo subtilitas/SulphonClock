@@ -19,6 +19,12 @@ the continuous integration (CI) setup are by Julian Wingert. See [Licence and cr
 | NTP sync interval | 6 h | 1 h |
 | Status | original hardware of the firmware | compiles and passes the host tests; **not run on a real board** |
 
+| ES3C28P, Neon face | ES3C28P, Builder face | ES3C28P, Alarms page |
+|---|---|---|
+| ![Neon face](docs/screens/es3c28p-neon.png) | ![Builder face](docs/screens/es3c28p-builder.png) | ![Alarms page](docs/screens/es3c28p-alarms.png) |
+
+The images are rendered by the host simulator (see [Tests](#tests)), not photographed.
+
 The board is selected in `Sulphon/s_config.h` (`SULPHON_BOARD`). Left undefined, it follows the chip the sketch is
 compiled for: ESP32-S3 selects the ES3C28P, everything else the SuperMini build.
 
