@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Host tests and coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-${{ hashFiles('tools/setup-arduino.sh', 'tools/install-arduino-cli.sh') }}
+      - name: Install arduino-cli, core and libraries
+        run: |
+          tools/install-arduino-cli.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" tools/setup-arduino.sh
+      - name: Tests, both boards
+        run: tools/test.sh
+      - name: Tests with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: SANITIZE=1 tools/test.sh
+      - name: Coverage matches README.md
+        run: tools/coverage.py --check
+
+  firmware:
+    name: Firmware ${{ matrix.board }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [c3, es3c28p]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-${{ hashFiles('tools/setup-arduino.sh', 'tools/install-arduino-cli.sh') }}
+      - name: Install arduino-cli, core and libraries
+        run: |
+          tools/install-arduino-cli.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.local/bin:$PATH" tools/setup-arduino.sh
+      - name: Build with all warnings
+        run: WARNINGS=all tools/build.sh ${{ matrix.board }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sulphon-${{ matrix.board }}
+          path: |
+            build/${{ matrix.board }}/Sulphon-${{ matrix.board }}-full.bin
+            build/${{ matrix.board }}/Sulphon.ino.bin
+          if-no-files-found: error

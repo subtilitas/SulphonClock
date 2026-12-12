@@ -1,0 +1,11 @@
+# build output
+build/
+*.elf
+*.map
+# editor / OS
+.vscode/
+.DS_Store
+Thumbs.db
+# never commit your own settings or secrets
+secrets.h
+*.env
