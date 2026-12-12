@@ -204,6 +204,8 @@ static bool es8311Init() {
   bool ok = i2cWrite(ES8311_ADDR, 0x00, 0x1F);            // reset
   delay(20);
   ok &= i2cWrite(ES8311_ADDR, 0x00, 0x00);
+  ok &= i2cWrite(ES8311_ADDR, 0x10, 0x1F);                // analog bias
+  ok &= i2cWrite(ES8311_ADDR, 0x11, 0x7F);                // reference (VMID) power-up
   ok &= i2cWrite(ES8311_ADDR, 0x00, 0x80);                // power-on, slave mode
   ok &= i2cWrite(ES8311_ADDR, 0x01, 0x3F);                // all clocks on, MCLK from the MCLK pin
   ok &= i2cWrite(ES8311_ADDR, 0x02, 0x00);                // pre-divider 1, pre-multiplier 1 (MCLK = 256 fs)
@@ -221,6 +223,7 @@ static bool es8311Init() {
   ok &= i2cWrite(ES8311_ADDR, 0x13, 0x10);                // output driver on
   ok &= i2cWrite(ES8311_ADDR, 0x1C, 0x6A);                // ADC equaliser bypass
   ok &= i2cWrite(ES8311_ADDR, 0x37, 0x08);                // DAC equaliser bypass
+  ok &= i2cWrite(ES8311_ADDR, 0x45, 0x00);
   ok &= i2cWrite(ES8311_ADDR, 0x32, SPEAKER_VOLUME);      // DAC volume
   return ok;
 }
@@ -257,6 +260,8 @@ void audioStop() {
   if (!auUp) return;
   auUp = false; auFreq = 0;
   for (int i = 0; i < 30 && auBusy; i++) delay(5);        // let the task leave i2s_write
+  i2cWrite(ES8311_ADDR, 0x32, 0x00); i2cWrite(ES8311_ADDR, 0x12, 0x02);   // codec power-down: DAC, modulators, analog
+  i2cWrite(ES8311_ADDR, 0x0E, 0xFF); i2cWrite(ES8311_ADDR, 0x0D, 0xFC);
   i2s_driver_uninstall(I2S_NUM_0);
 }
 void audioService() {                                     // from loop(): power the audio path down when it has been quiet

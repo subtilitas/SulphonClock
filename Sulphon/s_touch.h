@@ -19,12 +19,21 @@ bool touchAttached = false;
 #define FT6336_ADDR 0x38
 #define TS_POLL_MS  8
 struct { bool ready, down; int16_t x, y, x0; uint32_t lastPoll, downAt; int8_t swipe; } TS = {false, false, 0, 0, 0, 0, 0, 0};
+bool touchLevelMode();
 void touchHwInit() {
   pinMode(PIN_TP_INT, INPUT_PULLUP); pinMode(PIN_KEY, INPUT_PULLUP);
   gpio_hold_dis((gpio_num_t)PIN_TP_RST);
-  pinMode(PIN_TP_RST, OUTPUT); digitalWrite(PIN_TP_RST, LOW); delay(10); digitalWrite(PIN_TP_RST, HIGH);   // the controller answers ~300 ms later
   i2cBegin(); TS.ready = false; TS.down = false;
+  pinMode(PIN_TP_RST, OUTPUT);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED) {   // power-on or reset: reset the controller, it answers ~300 ms later
+    digitalWrite(PIN_TP_RST, LOW); delay(10); digitalWrite(PIN_TP_RST, HIGH);
+    for (int i = 0; i < 40 && !touchLevelMode(); i++) delay(10);
+  } else {                                           // wake from deep sleep: RST was held HIGH, the controller kept running
+    digitalWrite(PIN_TP_RST, HIGH); touchLevelMode();
+  }
 }
+// Puts the controller in level mode. Returns false while it does not answer.
+bool touchLevelMode() { TS.ready = i2cWrite(FT6336_ADDR, 0xA4, 0x00); return TS.ready; }
 // One poll. Returns true while a finger is on the screen; x runs 0..319 left to right in landscape.
 bool tsRead() {
   uint8_t b[5];

@@ -170,11 +170,12 @@ void pinsAwake() {
   gpio_hold_dis((gpio_num_t)PIN_BL);
   pwmBegin(pwmBL); pwmWrite(pwmBL, 0);
   ledWriteRaw(0, 0, 0);
+  if (!auUp) { gpio_hold_dis((gpio_num_t)PIN_AMP_EN); pinMode(PIN_AMP_EN, OUTPUT); digitalWrite(PIN_AMP_EN, HIGH); }   // amplifier off until the first tone
 }
 static void parkCommon() {
   ledsOffNow(); audioStop();
   pwmEnd(pwmBL); pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, LOW);
-  pinMode(PIN_NEO, OUTPUT); digitalWrite(PIN_NEO, LOW);
+  neopixelWrite(PIN_NEO, 0, 0, 0);                  // the pin stays with the RMT driver (idle LOW); pinMode() would detach it for good
 }
 void pinsForLightSleep() {
   parkCommon();
@@ -203,7 +204,14 @@ static esp_err_t padWakeDeep() {                    // both pins are RTC pins (G
   if (e == ESP_OK) e = esp_sleep_enable_ext1_wakeup(1ULL << PIN_KEY, ESP_EXT1_WAKEUP_ALL_LOW);
   return e;
 }
-static void padPrepDeep() {}
+// ext0 / ext1 hand both pins to the RTC domain, where the digital pull-ups do not apply: RTC pull-ups are enabled
+// and the RTC peripherals stay powered. The touch controller must be in level mode (INT LOW while touched).
+static void padPrepDeep() {
+  touchLevelMode();
+  rtc_gpio_pullup_en((gpio_num_t)PIN_TP_INT); rtc_gpio_pulldown_dis((gpio_num_t)PIN_TP_INT);
+  rtc_gpio_pullup_en((gpio_num_t)PIN_KEY);    rtc_gpio_pulldown_dis((gpio_num_t)PIN_KEY);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+}
 #else
 void pinsAwake() {                                  // (re)attach PWM outputs
   pwmBegin(pwmR); pwmBegin(pwmG); pwmBegin(pwmBZ);

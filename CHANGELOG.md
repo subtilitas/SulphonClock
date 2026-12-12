@@ -60,6 +60,16 @@ State of verification:
 - Builder face: float precision loss in star twinkle and bird wing phase after days of uptime.
 - Unused variable and unused functions that failed the build with `--warnings all`.
 
+### ES3C28P, found by desk review of the hardware code (not verified on a board)
+
+- `USE_FSPI_PORT` is not defined: with core 2.0.12 it made TFT_eSPI write to SPI3 while the pins are on SPI2.
+- The WS2812 pin stays with the RMT driver across sleep.
+- Deep-sleep wake pins get RTC pull-ups; the touch controller is not reset on a wake from deep sleep and is put in
+  level-interrupt mode before sleep.
+- ES8311: analog bias and reference registers (0x10, 0x11, 0x45) are written; the codec is powered down when idle.
+- The amplifier enable pin is driven HIGH (off) from boot.
+- The build stops if PSRAM is not enabled.
+
 ## v13 "Builder" (import)
 
 - Source of Sulphon OS v13 "Builder" by Ishaan (Sulphon), imported unchanged from the release archive

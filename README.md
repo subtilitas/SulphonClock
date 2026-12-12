@@ -132,7 +132,7 @@ Arduino IDE instead of `arduino-cli`:
 | Board | ESP32C3 Dev Module | ESP32S3 Dev Module |
 | USB CDC On Boot | Enabled | Enabled |
 | Flash Size | default | 16MB |
-| PSRAM | n/a | OPI PSRAM |
+| PSRAM | n/a | OPI PSRAM (required; the build stops without it) |
 | Partition Scheme | Huge APP (3MB No OTA) | 16M Flash (3MB APP/9.9MB FATFS) |
 | TFT_eSPI setup | copy `Sulphon/User_Setup.h` over `TFT_eSPI/User_Setup.h` | copy `Sulphon/User_Setup_ES3C28P.h` over `TFT_eSPI/User_Setup.h` |
 

@@ -212,6 +212,11 @@ void esp_sntp_stop();
 #define interrupts()
 enum esp_sleep_ext1_wakeup_mode_t { ESP_EXT1_WAKEUP_ALL_LOW, ESP_EXT1_WAKEUP_ANY_HIGH };
 esp_err_t esp_sleep_enable_ext1_wakeup(uint64_t mask, esp_sleep_ext1_wakeup_mode_t m);
+enum esp_sleep_pd_domain_t { ESP_PD_DOMAIN_RTC_PERIPH };
+enum esp_sleep_pd_option_t { ESP_PD_OPTION_OFF, ESP_PD_OPTION_ON, ESP_PD_OPTION_AUTO };
+inline esp_err_t esp_sleep_pd_config(esp_sleep_pd_domain_t, esp_sleep_pd_option_t) { return ESP_OK; }
+inline esp_err_t rtc_gpio_pullup_en(gpio_num_t) { return ESP_OK; }
+inline esp_err_t rtc_gpio_pulldown_dis(gpio_num_t) { return ESP_OK; }
 
 // ── I2C: FT6336G touch controller (0x38) and ES8311 codec (0x18) models ──────
 namespace sim {

@@ -48,6 +48,7 @@
 #include <algorithm>
 #include "esp_sntp.h"
 #include "esp_sleep.h"
+#include "driver/rtc_io.h"
 #include "esp_wifi.h"
 #include "esp_timer.h"
 #include "driver/gpio.h"
@@ -72,6 +73,9 @@
 #include "s_power.h"
 #include "s_console.h"
 
+#if SULPHON_BOARD == BOARD_ES3C28P && !defined(BOARD_HAS_PSRAM) && !defined(SULPHON_SIM)
+  #error "ES3C28P: enable PSRAM (Tools > PSRAM > OPI PSRAM). The two 320x240 frame buffers (307 kB) do not fit in internal RAM next to Wi-Fi."
+#endif
 #if TFT_WIDTH != NH || TFT_HEIGHT != NW
   #error "TFT_eSPI is not using the Sulphon setup for this board (User_Setup.h / User_Setup_ES3C28P.h, see README)"
 #endif

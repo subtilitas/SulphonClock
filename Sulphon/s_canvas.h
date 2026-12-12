@@ -109,7 +109,7 @@ class Canvas {
   }
   void drawSmoothRoundRect(int x, int y, int r, int ir, int w, int h, uint32_t fg, uint32_t bg = 0x00FFFFFF, uint8_t q = 0xF) {
     int x0 = X(x), y0 = Y(y), nr = (int)lroundf(r * KS), nir = max(0, nr - T(r - ir));
-    absNative([&](int ax, int ay) { sprN.drawSmoothRoundRect(x0 + ax, y0 + ay, nr, nir, X(x + w) - x0 - 2 * nr, Y(y + h) - y0 - 2 * nr, fg, bg, q); });
+    absNative([&](int ax, int ay) { sprN.drawSmoothRoundRect(x0 + ax, y0 + ay, nr, nir, X(x + w) - x0, Y(y + h) - y0, fg, bg, q); });   // w, h are the outer box; the library subtracts the corners
   }
 
   // ── round shapes: centre mapped, radius scaled by KS ──

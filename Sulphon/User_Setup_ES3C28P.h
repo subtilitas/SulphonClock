@@ -20,7 +20,8 @@
 #define TFT_RST  -1              // panel reset is wired to the chip's EN line
 // !! Do NOT define TFT_BL — Sulphon drives the backlight itself (GPIO45 PWM)
 
-#define USE_FSPI_PORT            // core 2.0.x on the ESP32-S3: selects SPI2, the default port index crashes in tft.init()
+// USE_FSPI_PORT stays undefined: on core 2.0.12 it makes TFT_eSPI write to the SPI3 registers while the pins are
+// routed to SPI2, and nothing reaches the panel. The default port is SPI2.
 
 #define LOAD_GLCD
 #define LOAD_FONT2
