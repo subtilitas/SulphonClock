@@ -5,9 +5,9 @@
 enum { PW_ON = 0, PW_DIM, PW_OFF };
 volatile uint8_t pw = PW_ON;
 uint32_t lastAct = 0;
-volatile bool netNeedNtp = false, netNeedWx = false, netWxForced = false, netPortalReq = false, netOffReq = false, netBusy = false;
+volatile bool netNeedNtp = false, netNeedWx = false, netWxForced = false, netNtpForced = false, netPortalReq = false, netOffReq = false, netBusy = false;
 volatile const char* netToastMsg = nullptr;
-String wifiSsid, wifiPass;
+char wifiSsid[33] = "", wifiPass[65] = "";            // fixed buffers: read by the network task while the main task may store new ones
 bool repairRequest = false;
 extern uint8_t ledAmbR, ledAmbG;   // defined in s_power.h
 volatile bool netPortalCancel = false;
@@ -38,7 +38,7 @@ void editTap(uint8_t n) {
     int cur = 0; for (int i = 0; i < 4; i++) if (DAYS_PRESET[i] == a.days) cur = i;
     a.days = DAYS_PRESET[(cur + (n == 1 ? 1 : 3)) % 4];
   }
-  R.alarmFired[alSel] = 0; markSettings();
+  alarmRearm(alSel); markSettings();
 }
 void editAdvance() {
   if (++editField > 2) {
@@ -69,7 +69,7 @@ void settingChange(uint8_t i, int d) {
     case ST_WIFISETUP: netPortalReq = true; toast("Join Wi-Fi: " AP_NAME, 3000); break;
     case ST_OTA:                                          // Web panel: on-demand control page, auto-closes
       if (otaWindowUntil && (int32_t)(otaWindowUntil - millis()) > 0) { otaWindowUntil = 0; toast("Web panel closed"); break; }
-      if (!wifiSsid.length()) { netPortalReq = true; toast("Join Wi-Fi: " AP_NAME, 3000); break; }   // no network yet: set one up first
+      if (!wifiSsid[0]) { netPortalReq = true; toast("Join Wi-Fi: " AP_NAME, 3000); break; }   // no network yet: set one up first
       otaWindowUntil = millis() + 10UL * 60 * 1000; panelSeen = false; toast("Panel opens at " HOSTNAME ".local", 3500); break;
     case ST_RESETSTATS:
       R.boots = R.wakes = R.lightSleeps = R.deepSleeps = R.touchWakes = 0; R.awakeS = R.lightS = R.deepS = 0;
@@ -135,7 +135,7 @@ void onTap(uint8_t n) {
       if (editMode) { editTap(n); break; }
       if (n == 1) alSel = (alSel + 1) % ALARM_N;
       else if (n == 2) { uint8_t i = alSel;                  // Buddy punches the switch
-        buddyErrand(ER_PUNCH, 147, SB + 1 + i * 27 + 12, [i] { S.al[i].on = !S.al[i].on; R.alarmFired[i] = 0; markSettings(); toast(S.al[i].on ? "Alarm on" : "Alarm off"); }); }
+        buddyErrand(ER_PUNCH, 147, SB + 1 + i * 27 + 12, [i] { S.al[i].on = !S.al[i].on; alarmRearm(i); markSettings(); toast(S.al[i].on ? "Alarm on" : "Alarm off"); }); }
       else { editMode = true; editField = 0; toast("tap + \x07 2x jump \x07 hold next", 2400); }
       break;
     case P_WORLD: S.citySet = (S.citySet + 1) % CITYSET_N; cityOffSet = 255; markSettings(); break;

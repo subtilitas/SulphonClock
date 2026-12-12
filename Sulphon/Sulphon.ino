@@ -6,13 +6,16 @@
      ███████║╚██████╔╝███████╗██║     ██║  ██║╚██████╔╝██║ ╚████║   OS v12
      ╚══════╝ ╚═════╝ ╚══════╝╚═╝     ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝   by Ishaan
 
-   ESP32-C3 SuperMini · ST7735 160×128 · TTP223 · RGB LED · buzzer · 900 mAh
-   Target: ESP32 Arduino core 2.0.12  (also builds on 3.x)
+   Boards (selected in s_config.h, default: by the chip the sketch is compiled for)
+     ESP32-C3 SuperMini · ST7735 160×128 · TTP223 · RGB LED · buzzer · 900 mAh
+     LCDWIKI ES3C28P: ESP32-S3 · ILI9341V 320×240 · FT6336G touch · ES8311 codec · WS2812
+   Target: ESP32 Arduino core 2.0.12
 
    Files in this sketch folder
      s_config.h   ← your settings (pins, battery, location)
      s_compat.h   core 2/3 + library-version shims
      s_core.h     data model, persistence, time, log
+     s_canvas.h   drawing surface: maps the 160×128 layout onto the panel resolution
      s_hw.h       backlight, RGB engine (tri-state blue), sound, fuel gauge
      s_touch.h    gesture engine
      s_apps.h     alarms, focus, timer, astronomy, chime, night, game logic
@@ -54,6 +57,7 @@
 
 #include "s_compat.h"
 #include "s_core.h"
+#include "s_canvas.h"
 #include "s_hw.h"
 #include "s_touch.h"
 #include "s_apps.h"
@@ -68,8 +72,8 @@
 #include "s_power.h"
 #include "s_console.h"
 
-#if TFT_WIDTH != 128 || TFT_HEIGHT != 160
-  #error "TFT_eSPI is not using the Sulphon User_Setup.h (copy it into libraries/TFT_eSPI)"
+#if TFT_WIDTH != NH || TFT_HEIGHT != NW
+  #error "TFT_eSPI is not using the Sulphon setup for this board (User_Setup.h / User_Setup_ES3C28P.h, see README)"
 #endif
 
 bool battCritical() { return R.hasBatt && !R.charging && R.soc >= 0 && R.soc < 3; }
@@ -96,8 +100,7 @@ void setup() {
   if (cold) batLoad();
   { Preferences q; q.begin("sulphd", false); q.putUChar("bc", (uint8_t)bootCause); q.putUChar("rr", (uint8_t)esp_reset_reason()); q.end(); }
   analogSetAttenuation(ADC_11db);
-  gpio_hold_dis((gpio_num_t)PIN_TOUCH);
-  pinMode(PIN_TOUCH, INPUT_PULLDOWN);
+  touchHwInit();
   credsLoad();
 
   // ── Timer wake from deep sleep: do the job in the dark, sleep again ──────
@@ -112,7 +115,7 @@ void setup() {
     }
     // something is due → continue into a full wake
   }
-  if (bootCause == ESP_SLEEP_WAKEUP_GPIO) R.touchWakes++;
+  if (wokeByPad(bootCause)) R.touchWakes++;
 
   // ── Display bring-up (v10 order: pins → panel, BEFORE any PWM machinery) ─
   // After a deep-sleep wake try the fast resume (SLPOUT only, ~5 ms) so the
@@ -124,18 +127,20 @@ void setup() {
   else displayInitFull();
 
   // ── Full wake ──────────────────────────────────────────────────────────
-  setCpuFrequencyMhz(160);
+  setCpuFrequencyMhz(CPU_MHZ);
   pinsAwake(); blSnap(0);
-#if SOC_GPIO_SUPPORT_SLP_SWITCH
+#if !HAS_TOUCHSCREEN
   lightSleepKeep(PIN_TOUCH);
 #endif
+#if SULPHON_BOARD == BOARD_C3_SUPERMINI
   if (cold) autoRepArm = true;
+#endif
   spr.setColorDepth(16);
   spriteOk = spr.createSprite(W, H) != nullptr;
   if (!spriteOk) slog("sprite alloc failed");
   touchAttach();
   randomSeed(esp_random());
-  page = (R.page < P_COUNT && pageVisible(R.page)) ? R.page : P_CLOCK;
+  page = (R.page < P_COUNT && pageVisible(R.page)) ? R.page : (uint8_t)P_CLOCK;
   if (R.pomState == PS_IDLE) R.pomRemain = pomLen(R.pomPhase);
   webSetup();
   startNetTask();
@@ -147,10 +152,11 @@ void setup() {
     // The first init after power-on leaves this panel with stray off-colour pixels (a re-init ~3 s later always fixed
     // them, see autoRep in loop()). Do that repair now, while the screen is still dark from the boot animation, so the
     // first clock frame is already clean. The 3.4 s repair stays as a backup; both are invisible (black, then redrawn).
-    SPI.end(); SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);
-    tft.init(); tft.setRotation(1); tft.fillScreen(TFT_BLACK); frameInvalidate();
+#if SULPHON_BOARD == BOARD_C3_SUPERMINI
+    tftBusRestart(); tftPanelInit(); frameInvalidate();
+#endif
   }
-  else slog("%s wake (%s)", bootCause == ESP_SLEEP_WAKEUP_GPIO ? "Touch" : bootCause == ESP_SLEEP_WAKEUP_TIMER ? "Timer" : "Reset", fast ? "fast" : "init");
+  else slog("%s wake (%s)", wokeByPad(bootCause) ? "Touch" : bootCause == ESP_SLEEP_WAKEUP_TIMER ? "Timer" : "Reset", fast ? "fast" : "init");
   pw = PW_ON; lastAct = millis();                     // awakeSince keeps counting from boot (setup time is awake time)
   touchSwallowCurrent();
   renderFrame();
@@ -168,8 +174,8 @@ void loop() {
   if (autoRepArm && !autoRep && millis() > 3400) {
     autoRep = true; autoRepArm = false;
     R.panelAsleep = false;
-    SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);
-    tft.init(); tft.setRotation(1); tft.fillScreen(TFT_BLACK); frameInvalidate();
+    tftSpi(tft, 0).begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);
+    tftPanelInit(); frameInvalidate();
     slog("auto-repair at %lums", (unsigned long)millis());
     renderFrame();
   }
@@ -182,10 +188,18 @@ void loop() {
   if (testRingRequest) { testRingRequest = false; startRing(RING_ALARM, 0); }
   if (webTapReq) { int8_t r = webTapReq; webTapReq = 0; lastAct = millis(); if (r > 0) onTap(r); else onHold(r == -1 ? 1 : -1); }
 
+  // expired one-shot deadlines are cleared, so they cannot match again when millis() wraps (49.7 days)
+  if (findUntil && (int32_t)(findUntil - millis()) <= 0) findUntil = 0;
+  if (wakePrevStart && millis() - wakePrevStart >= 20000) wakePrevStart = 0;
+  if (tlAt && millis() - tlAt >= TL_MS) tlAt = 0;
+  if (doodleShow && millis() - doodleAt >= DOODLE_MS) doodleShow = false;
+  if (toastMsg[0] && millis() - toastAt > toastDur) toastMsg[0] = 0;
+
   touchProcess();
   serviceEvents();
   ringUpdate();
   sndUpdate();
+  audioService();
   ledAuto(); ledUpdate(ledMaster());
   blUpdate();
 
@@ -196,7 +210,7 @@ void loop() {
     if (R.hasBatt && !R.charging && battPct() <= 10 && !R.lowWarned) { R.lowWarned = true; JINGLE(SFX_LOWBAT); toast("Battery low", 3000); slog("Battery low %u%%", battPct()); }
     if (R.charging || battPct() > 20) R.lowWarned = false;
   }
-  if (now - lr > 30UL * 60 * 1000) { lr = now; battSample(true); }
+  if (now - lr > 30UL * 60 * 1000) { lr = now; battSample(pw != PW_ON); }   // a rested reading only while the screen is off
   if (now - la > 10000) { la = now; accountAwake(); }
   static uint32_t lw = 0; static bool lwInit = false;  // Wi-Fi-on seconds (power diagnostics)
   if (!lwInit) { lwInit = true; lw = now; }            // (old `lw = now | 1` made now - lw wrap to ~4e9 -> garbage)
@@ -212,7 +226,9 @@ void loop() {
   uint32_t fi = pw == PW_ON ? 10 : 120;                    // up to ~100 fps on (dirty-span push keeps frames cheap), ~8 fps dimmed
   buddyService();                                          // an errand's action runs here, outside the frame
   if (now - lastFrameMs >= fi) renderFrame();
-  if (battCritical() && S.timeoutIdx != 0) { S.timeoutIdx = 0; toast("Battery critical", 3000); }
+  { static bool critShown = false; bool crit = battCritical();   // the 10 s screen timeout is applied in powerManage, the saved setting stays
+    if (crit && !critShown) toast("Battery critical", 3000);
+    critShown = crit; }
   powerManage();
   vTaskDelay(1);
 }

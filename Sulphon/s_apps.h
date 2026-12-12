@@ -6,17 +6,74 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 
 // ═══ Time-zone offset helper ════════════════════════════════════════════════
-static int32_t tzOffsetFor(const char* tz, time_t n) {
-  setenv("TZ", tz, 1); tzset();
-  struct tm l; localtime_r(&n, &l); struct tm g; gmtime_r(&n, &g);
-  int32_t d = (l.tm_hour - g.tm_hour) * 3600 + (l.tm_min - g.tm_min) * 60;
-  int dd = l.tm_yday - g.tm_yday; if (dd > 1) dd = -1; if (dd < -1) dd = 1;
-  return d + dd * 86400;
+// UTC offset (seconds east) of a POSIX TZ string at time n, computed without touching the process TZ variable,
+// so it is safe while another task formats local time. Supports "STD offset [DST [offset] [,Mm.w.d[/time],Mm.w.d[/time]]]"
+// with plain or <quoted> names. Julian-day rules (Jn / n) are not supported: such a zone is treated as having no DST.
+static const char* tzSkipName(const char* p) {
+  if (*p == '<') { while (*p && *p != '>') p++; return *p ? p + 1 : p; }
+  while (isalpha((unsigned char)*p)) p++;
+  return p;
 }
-int32_t localOffsetS() {                                  // cached, restores local TZ
-  static int32_t off = 0; static uint32_t at = 0;
+static const char* tzReadTime(const char* p, int32_t* out) {     // [+-]h[h][:mm[:ss]]
+  int sign = 1; if (*p == '-') { sign = -1; p++; } else if (*p == '+') p++;
+  int32_t v[3] = {0, 0, 0}; int k = 0;
+  if (!isdigit((unsigned char)*p)) { *out = 0; return nullptr; }
+  for (;;) {
+    while (isdigit((unsigned char)*p)) { v[k] = v[k] * 10 + (*p - '0'); if (v[k] > 100000) return nullptr; p++; }
+    if (*p == ':' && k < 2 && isdigit((unsigned char)p[1])) { k++; p++; } else break;
+  }
+  *out = sign * (v[0] * 3600 + v[1] * 60 + v[2]);
+  return p;
+}
+static int64_t tzCivilDays(int y, int m, int d) {                // days since 1970-01-01 (Howard Hinnant)
+  y -= (m <= 2);
+  int era = (y >= 0 ? y : y - 399) / 400, yoe = y - era * 400;
+  int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return (int64_t)era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+struct TzRule { int m, w, d; int32_t t; };
+static const char* tzReadRule(const char* p, TzRule* r) {        // ,Mm.w.d[/time]
+  if (*p != ',' || p[1] != 'M') return nullptr;
+  p += 2; char* e;
+  r->m = strtol(p, &e, 10); if (e == p || *e != '.') return nullptr; p = e + 1;
+  r->w = strtol(p, &e, 10); if (e == p || *e != '.') return nullptr; p = e + 1;
+  r->d = strtol(p, &e, 10); if (e == p) return nullptr; p = e;
+  r->t = 7200;
+  if (*p == '/') { p = tzReadTime(p + 1, &r->t); if (!p) return nullptr; }
+  if (r->m < 1 || r->m > 12 || r->w < 1 || r->w > 5 || r->d < 0 || r->d > 6) return nullptr;
+  return p;
+}
+static int64_t tzRuleWall(int year, const TzRule& r) {           // wall-clock seconds (as if UTC) of the rule in that year
+  int64_t first = tzCivilDays(year, r.m, 1);
+  int wd = (int)(((first + 4) % 7 + 7) % 7);                     // weekday of the 1st, 0 = Sunday
+  int day = 1 + (r.d - wd + 7) % 7 + (r.w - 1) * 7;
+  static const uint8_t ML[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  int ml = ML[r.m - 1] + ((r.m == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) ? 1 : 0);
+  while (day > ml) day -= 7;                                     // week 5 means "last"
+  return (first + day - 1) * 86400LL + r.t;
+}
+static int32_t tzOffsetFor(const char* tz, time_t n) {
+  const char* p = tzSkipName(tz);
+  int32_t v;
+  if (p == tz || !(p = tzReadTime(p, &v))) return 0;
+  int32_t stdOff = -v;                                           // POSIX offsets count west of Greenwich
+  const char* q = tzSkipName(p);
+  if (q == p) return stdOff;                                     // no daylight-saving name
+  p = q;
+  int32_t dstOff = stdOff + 3600;
+  if (*p && *p != ',') { if (!(p = tzReadTime(p, &v))) return stdOff; dstOff = -v; }
+  TzRule a = {3, 2, 0, 7200}, b = {11, 1, 0, 7200};              // no rule given: second Sunday of March .. first Sunday of November
+  if (*p == ',') { if (!(p = tzReadRule(p, &a)) || !(p = tzReadRule(p, &b))) return stdOff; }
+  time_t ls = n + stdOff; struct tm g; gmtime_r(&ls, &g);
+  int64_t start = tzRuleWall(g.tm_year + 1900, a) - stdOff;      // the change to DST happens in standard time
+  int64_t end   = tzRuleWall(g.tm_year + 1900, b) - dstOff;      // the change back happens in daylight time
+  bool dst = start < end ? ((int64_t)n >= start && (int64_t)n < end) : !((int64_t)n >= end && (int64_t)n < start);
+  return dst ? dstOff : stdOff;
+}
+int32_t localOffsetS() {                                  // cached for 300 s; a changed S.tz drops the cache
+  static int32_t off = 0; static uint32_t at = 0; static char forTz[sizeof S.tz] = "";
   uint32_t n = nowS();
-  if (!at || n - at > 300 || n < at) { off = tzOffsetFor(S.tz, n); at = n; }
+  if (!at || n - at > 300 || n < at || strcmp(forTz, S.tz)) { off = tzOffsetFor(S.tz, n); at = n; strlcpy(forTz, S.tz, sizeof forTz); }
   return off;
 }
 
@@ -103,6 +160,22 @@ uint32_t alarmNext(uint32_t after, uint8_t* idx = nullptr) {
   }
   return best;
 }
+// An alarm rings if its time passed at most ALARM_LATE_S ago (the CPU can be busy or asleep at the exact second).
+#define ALARM_LATE_S 600
+// First alarm that is due and has not rung for that occurrence. Every alarm is checked, not only the earliest.
+bool alarmDue(uint32_t n, uint8_t* idx = nullptr, uint32_t* at = nullptr) {
+  if (!R.timeSynced || n < ALARM_LATE_S) return false;
+  for (uint8_t i = 0; i < ALARM_N; i++) {
+    uint32_t a = alarmNextOne(i, n - ALARM_LATE_S);
+    if (a && a <= n && R.alarmFired[i] != a) { if (idx) *idx = i; if (at) *at = a; return true; }
+  }
+  return false;
+}
+// After an alarm is edited or switched: an occurrence that already lies in the past counts as done, so it does not ring late.
+void alarmRearm(uint8_t i) {
+  uint32_t n = nowS(), a = (R.timeSynced && n >= ALARM_LATE_S) ? alarmNextOne(i, n - ALARM_LATE_S) : 0;
+  R.alarmFired[i] = (a && a <= n) ? a : 0;
+}
 uint8_t alarmsOn() { uint8_t c = 0; for (auto& a : S.al) c += a.on; return c; }
 
 // sunrise: screen + LED ramp during the 3 min before the next alarm
@@ -127,7 +200,10 @@ void startRing(uint8_t kind, uint8_t idx = 0) {
   sndPlay(tn.n, tn.len, true, 6);
   slog(kind == RING_ALARM ? "Alarm %u ringing" : "Timer done", idx + 1);
 }
-void stopRing() { ring = RING_NONE; sndStop(); R.snoozeUntil = 0; R.snoozeCount = 0; SFX(SFX_STOP); }
+void stopRing() {
+  if (ring != RING_TIMER) { R.snoozeUntil = 0; R.snoozeCount = 0; }   // stopping the timer tone keeps a snoozed alarm
+  ring = RING_NONE; sndStop(); SFX(SFX_STOP);
+}
 void snoozeRing() {
   if (ring == RING_ALARM) { R.snoozeUntil = nowS() + 300; R.snoozeIdx = ringAlarm; R.snoozeCount++; toast("Snoozed 5 min"); }
   ring = RING_NONE; sndStop();
@@ -186,7 +262,6 @@ void cityOffsetsRefresh() {
   uint32_t n = nowS();
   if (cityOffSet == S.citySet && n - cityOffAt < 60) return;
   for (int i = 0; i < 3; i++) cityOff[i] = tzOffsetFor(CITIES[(S.citySet % CITYSET_N) * 3 + i].tz, n);
-  applyTZ();
   cityOffAt = n; cityOffSet = S.citySet;
 }
 
@@ -304,15 +379,16 @@ void serviceEvents() {
   uint32_t n = nowS();
   if (n == lastN) return;
   lastN = n;
+  if (shiftPending) applyShift();
   if (!ring && R.timeSynced) {
-    uint8_t idx = 0; uint32_t a = alarmNext(n - 120, &idx);
-    if (a && a <= n && R.alarmFired[idx] != a) {
+    uint8_t idx = 0; uint32_t a = 0;
+    if (alarmDue(n, &idx, &a)) {
       R.alarmFired[idx] = a; R.snoozeCount = 0; startRing(RING_ALARM, idx);
       if (S.al[idx].days == 0) { S.al[idx].on = false; markSettings(); }
     }
   }
   if (!ring && R.snoozeUntil && n >= R.snoozeUntil) { R.snoozeUntil = 0; startRing(RING_ALARM, R.snoozeIdx); }
-  if (R.tmrState == TS_RUN && (int32_t)(R.tmrEnd - n) <= 0) { R.tmrState = TS_IDLE; R.tmrRemain = R.tmrSet; if (!ring) startRing(RING_TIMER); }
+  if (!ring && R.tmrState == TS_RUN && (int32_t)(R.tmrEnd - n) <= 0) { R.tmrState = TS_IDLE; R.tmrRemain = R.tmrSet; startRing(RING_TIMER); }   // a timer that ends during an alarm rings after it
   if (R.pomState == PS_RUN && (int32_t)(R.pomEnd - n) <= 0) pomAdvance(true);
   chimeService();
   if (n % 30 == 0) nightEvaluate();
@@ -321,8 +397,9 @@ void serviceEvents() {
 uint32_t nextEventS() {
   uint32_t n = nowS(), best = 0;
   auto take = [&](uint32_t e) { if (e && e > n && (!best || e < best)) best = e; };
+  if (alarmDue(n)) return n + 1;                             // an alarm is already waiting to ring
   uint32_t a = alarmNext(n);
-  if (a) take(S.sunrise ? (a > n + SUNRISE_S + 2 ? a - SUNRISE_S : n + 1) : a);
+  if (a) take((S.sunrise && a != sunCancelAlarm) ? (a > n + SUNRISE_S + 2 ? a - SUNRISE_S : n + 1) : a);
   take(R.snoozeUntil);
   if (R.tmrState == TS_RUN) take(R.tmrEnd);
   if (R.pomState == PS_RUN) take(R.pomEnd);
@@ -336,7 +413,7 @@ bool chimeDue() {
 }
 bool eventDue() {
   uint32_t n = nowS();
-  if (R.timeSynced) { uint8_t i = 0; uint32_t a = alarmNext(n - 120, &i); if (a && a <= n && R.alarmFired[i] != a) return true; }
+  if (alarmDue(n)) return true;
   if (R.snoozeUntil && n >= R.snoozeUntil) return true;
   if (R.tmrState == TS_RUN && (int32_t)(R.tmrEnd - n) <= 0) return true;
   if (R.pomState == PS_RUN && (int32_t)(R.pomEnd - n) <= 0) return true;

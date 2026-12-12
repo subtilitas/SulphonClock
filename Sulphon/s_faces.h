@@ -29,8 +29,9 @@ void clockDock(const struct tm& t) {
     else if (d >= 3600) snprintf(asub, sizeof asub, "%luh%02lum", (unsigned long)(d / 3600), (unsigned long)(d / 60 % 60));
     else snprintf(asub, sizeof asub, "%lu min", (unsigned long)(d / 60 + 1));
   }
+  const int ax = UI_SCALED ? 70 : 67;                          // alarm text column; the scaled bell is wider
   int aw = max(spr.textWidth(at, 2), spr.textWidth(asub, 1));
-  int tc = max(104, 67 + aw + 7);                              // third column starts here
+  int tc = max(104, ax + aw + 7);                              // third column starts here
   spr.drawFastVLine(53, 80, 22, dv); spr.drawFastVLine(tc - 3, 80, 22, dv);
   if (w.valid) {
     drawWxIcon(wxIcon(w.code), 16, 90, .42f, w.day, T->card);
@@ -42,8 +43,8 @@ void clockDock(const struct tm& t) {
     else txt("--", 28, 84, 2, T->sub);
   }
   iconBell(61, 87, aoff ? T->dim : T->acc);
-  if (aoff) txt(at, 67, 84, 2, T->dim);
-  else { txt(at, 67, 78, 2, T->txt); txt(asub, 67, 96, 1, T->sub); }
+  if (aoff) txt(at, ax, 84, 2, T->dim);
+  else { txt(at, ax, 78, 2, T->txt); txt(asub, ax, 96, 1, T->sub); }
   const char* lab = "BATTERY";
   if (R.pomState == PS_RUN)      { lab = PH_TXT[R.pomPhase]; fmtDur(b, sizeof b, pomRemaining()); }
   else if (R.tmrState == TS_RUN) { lab = "TIMER"; fmtDur(b, sizeof b, tmrRemaining()); }
@@ -171,7 +172,7 @@ void faceRetro(const struct tm& t, float) {
   snprintf(b, sizeof b, "%02d", t.tm_sec); txt(b, 154, 72, 4, T->acc, TR_DATUM);
   Wx w = wxCopy(); char l[44];
   if (w.valid) snprintf(l, sizeof l, "%dC  %s  AQI %d", (int)lroundf(w.t), wxText(w.code), w.aqi);
-  else { SunInfo si = sunToday(); if (si.rise >= 0) snprintf(l, sizeof l, "SUNRISE %02d:%02d  SUNSET %02d:%02d", si.rise / 60, si.rise % 60, si.set / 60, si.set % 60); else strcpy(l, "waiting for time sync"); }
+  else { SunInfo si = sunToday(); if (si.rise >= 0 && si.set >= 0) snprintf(l, sizeof l, "SUNRISE %02d:%02d  SUNSET %02d:%02d", si.rise / 60, si.rise % 60, si.set / 60, si.set % 60); else strcpy(l, "waiting for time sync"); }
   txtFit(l, 6, 100, 1, T->sub, 148);
 }
 
@@ -272,13 +273,28 @@ static inline uint16_t blend565(uint16_t fg, uint16_t bg, uint8_t a) {
   return (uint16_t)(r | (r >> 16));
 }
 uint16_t* fbP = nullptr;                                     // frame buffer, set at the start of a face that blends
+// One layout pixel (absolute coordinates, inside the screen) blended into the frame buffer: 1 native pixel on a
+// 160 x 128 panel, the mapped cell on a larger one.
+static inline void fbCell(int ax, int ay, uint16_t c, uint8_t a) {
+#if UI_SCALED
+  int x0 = nX(ax), x1 = nX(ax + 1), y1 = nY(ay + 1);
+  for (int ny = nY(ay); ny < y1; ny++) {
+    uint16_t* p = fbP + ny * FBW + x0;
+    for (int nx = x0; nx < x1; nx++, p++) {
+      uint16_t v = a >= 248 ? c : blend565(c, (uint16_t)((*p >> 8) | (*p << 8)), a);
+      *p = (uint16_t)((v >> 8) | (v << 8));
+    }
+  }
+#else
+  uint16_t* p = fbP + ay * FBW + ax;
+  uint16_t v = a >= 248 ? c : blend565(c, (uint16_t)((*p >> 8) | (*p << 8)), a);
+  *p = (uint16_t)((v >> 8) | (v << 8));
+#endif
+}
 static inline void fbBlend(int x, int y, uint16_t c, uint8_t a) {
   int ax = x + curDX;
   if (!fbP || ax < 0 || ax >= W || ax < curDX || ax >= curDX + W || y < 0 || y >= CH || a < 8) return;
-  uint16_t* p = fbP + (y + SB) * W + ax;
-  uint16_t v = (uint16_t)((*p >> 8) | (*p << 8));
-  v = blend565(c, v, a);
-  *p = (uint16_t)((v >> 8) | (v << 8));
+  fbCell(ax, y + SB, c, a);
 }
 // Soft radial glow in integer maths (the C3 has no FPU: a float per pixel cost ~12 ms a frame)
 void glow(int cx, int cy, int R, uint16_t col, int strength) {
@@ -375,7 +391,7 @@ void faceWindow(const struct tm& t0, float secF) {
   uint32_t ms = millis();
   bool flash = false;
   if (k == WI_STORM) {
-    if (!boltNext || ms > boltNext) { boltAt = ms; boltNext = ms + 2500 + random(5000); if (S.leds && !nightNow) ledFlash(255, 220, 0); }   // the LED flashes with the lightning
+    if (!boltNext || (int32_t)(ms - boltNext) > 0) { boltAt = ms; boltNext = ms + 2500 + random(5000); if (S.leds && !nightNow) ledFlash(255, 220, 0); }   // the LED flashes with the lightning
     flash = ms - boltAt < 110;
   }
   for (int y = 0; y < CH; y++) {                          // sky gradient
@@ -400,7 +416,7 @@ void faceWindow(const struct tm& t0, float secF) {
   // night extras: shooting stars (now and then, or on a tap) and a plane with blinking lights
   if (starA > .3f) {
     if (!meteorNext) meteorNext = ms + 20000 + random(40000);
-    if (ms > meteorNext) { meteorAt = ms; meteorNext = ms + 25000 + random(50000); }
+    if ((int32_t)(ms - meteorNext) > 0) { meteorAt = ms; meteorNext = ms + 25000 + random(50000); }
     uint32_t me = ms - meteorAt;
     if (meteorAt && me < 650) {
       float f = me / 650.f, x0 = 30 + (meteorAt / 13) % 90, y0 = 6 + (meteorAt / 7) % 20;
@@ -435,7 +451,6 @@ void faceWindow(const struct tm& t0, float secF) {
     float f = ((nowM - si.set + 1440) % 1440) / max(1.f, nl);
     if (f <= 1) {
       int mx = 10 + (int)(f * 140), my = 44 - (int)(sinf(f * PI) * 32);
-      uint16_t mb = skyAt(my);
       float il = moonIllum(moonPhase());
       glow(mx, my, 20, C565(170, 190, 240), (int)((30 + 70 * il) * (1 - cover)));
       drawMoon(mx, my, 7, moonPhase(), skyAt(my));
@@ -720,8 +735,7 @@ void faceLife(const struct tm& t, float secF) {
       else if (c) col = blend565(old, bg, (uint8_t)(c * 2));                               // trail
       else continue;
       if (wl == 2) col = blend565(col, bg, 70);                                            // quiet halo keeps the digits readable
-      uint16_t sw = (uint16_t)((col >> 8) | (col << 8));
-      uint16_t* p = fb + py * W + px; p[0] = sw; p[1] = sw; p[W] = sw; p[W + 1] = sw;
+      fbP = fb; fbCell(px, py, col, 255); fbCell(px + 1, py, col, 255); fbCell(px, py + 1, col, 255); fbCell(px + 1, py + 1, col, 255);
     }
   }
   char ds[20]; snprintf(ds, sizeof ds, "gen %lu", (unsigned long)lfGen);
@@ -775,7 +789,9 @@ void faceDay(const struct tm& t, float secF) {
   float hx, hy; dayPt(cx, cy, (R0 + R1) / 2.f, now, hx, hy);       // now hand with the sun or the moon on it
   float ix, iy; dayPt(cx, cy, R1 - 9, now, ix, iy);              // a short needle at the ring, clear of the time text
   wLine(ix, iy, hx, hy, 2.f, T->txt, b0);
-  bool isDay = si.rise >= 0 && si.set >= 0 && now * 60 >= si.rise && now * 60 < si.set;
+  const int nowMin = (int)(now * 60);
+  const int daySpan = (si.set - si.rise + 1440) % 1440;         // modulo one day: a sunset after local midnight still counts
+  bool isDay = si.rise >= 0 && si.set >= 0 && (nowMin - si.rise + 1440) % 1440 < daySpan;
   if (isDay) { spr.fillSmoothCircle(hx, hy, 6, mixc(C565(255, 200, 40), b0, 120), b0); spr.fillSmoothCircle(hx, hy, 4, C565(255, 220, 90), b0); }
   else { spr.fillSmoothCircle(hx, hy, 5, C565(230, 230, 210), b0); spr.fillSmoothCircle(hx + 2, hy - 2, 4, mixc(night, b0, 128), C565(230, 230, 210)); }
   char b[24];
@@ -785,8 +801,8 @@ void faceDay(const struct tm& t, float secF) {
   // right column: the day in numbers
   const int X = 113; int y = 4;
   auto row = [&](const char* lab, const char* val, uint16_t vc) { txt(lab, X, y, 1, T->sub); txt(val, X, y + 10, 2, vc); y += 28; };
-  if (si.rise >= 0) { fmtHM(b, sizeof b, si.rise / 60, si.rise % 60, S.h24); row("SUNRISE", b, T->txt); fmtHM(b, sizeof b, si.set / 60, si.set % 60, S.h24); row("SUNSET", b, T->txt);
-    int left = isDay ? si.set - (int)(now * 60) : -1;
+  if (si.rise >= 0 && si.set >= 0) { fmtHM(b, sizeof b, si.rise / 60, si.rise % 60, S.h24); row("SUNRISE", b, T->txt); fmtHM(b, sizeof b, si.set / 60, si.set % 60, S.h24); row("SUNSET", b, T->txt);
+    int left = isDay ? (si.set - nowMin + 1440) % 1440 : -1;
     if (left > 0) { snprintf(b, sizeof b, "%dh%02dm", left / 60, left % 60); row("DARK IN", b, T->acc); }
     else { snprintf(b, sizeof b, "%dh%02dm", (int)si.dayLen, (int)((si.dayLen - (int)si.dayLen) * 60)); row("DAYLIGHT", b, T->acc); } }
   if (w.valid) { snprintf(b, sizeof b, "H%d L%d", w.dMax[0] / 10, w.dMin[0] / 10); txt(b, X, y, 1, T->sub); }

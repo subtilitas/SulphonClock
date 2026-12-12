@@ -104,20 +104,23 @@ void pageWeather() {
 // ═══ SKY: sun arc + moon ════════════════════════════════════════════════════
 void pageSky() {
   SunInfo si = sunToday(); char b[32];
-  if (si.rise < 0) { txt("Waiting for time...", 80, 50, 2, T->sub, MC_DATUM); return; }
+  if (si.rise < 0 || si.set < 0) { txt(R.timeSynced ? "No sunrise today" : "Waiting for time...", 80, 50, 2, T->sub, MC_DATUM); return; }   // polar day / night: no rise or set
   struct tm t; localNow(t); int nowM = t.tm_hour * 60 + t.tm_min;
   const int cx = 52, cy = 62, r = 44;
   for (int a = 0; a <= 180; a += 3) {                       // dotted horizon arc
     float rad = a * DEG2RAD; spr.drawPixel(cx - cosf(rad) * r, cy - sinf(rad) * r * .8f, T->dim);
   }
   spr.drawFastHLine(4, cy, 96, mixc(T->sub, bgv(cy), 120));
-  float f = (nowM - si.rise) / (float)max(1, si.set - si.rise);
-  bool up = f >= 0 && f <= 1;
+  // minutes are taken modulo one day, so a sunset after local midnight (set < rise) keeps its arc
+  const int daySpan = max(1, (si.set - si.rise + 1440) % 1440), nightSpan = max(1, 1440 - daySpan);
+  const int sinceRise = (nowM - si.rise + 1440) % 1440;
+  float f = sinceRise / (float)daySpan;
+  bool up = sinceRise <= daySpan;
   if (up) {
     for (int a = 0; a <= (int)(180 * f); a += 2) { float rad = a * DEG2RAD; spr.drawPixel(cx - cosf(rad) * r, cy - sinf(rad) * r * .8f, T->acc); }
     float rad = f * PI; sunShape(cx - cosf(rad) * r, cy - sinf(rad) * r * .8f, .55f, bgv(cy - 20), false);
   } else {
-    float p = moonPhase(); float g = nowM > si.set ? (nowM - si.set) / (float)(1440 - si.set + si.rise) : (nowM + 1440 - si.set) / (float)(1440 - si.set + si.rise);
+    float p = moonPhase(); float g = ((nowM - si.set + 1440) % 1440) / (float)nightSpan;
     float rad = constrain(g, 0.f, 1.f) * PI; drawMoon(cx - cosf(rad) * r, cy - sinf(rad) * r * .8f, 6, p, bgv(cy - 20));
   }
   snprintf(b, sizeof b, "%02d:%02d", si.rise / 60, si.rise % 60); txt(b, 4, cy + 4, 1, T->txt);
@@ -242,7 +245,7 @@ void pageAlarms() {
     { int bh = (int)(15 * alHi[i]); if (bh >= 2) spr.fillSmoothRoundRect(2, y + 12 - bh / 2, 3, bh, 1, T->pri); }   // bar grows from the middle
     bool blink = (millis() / 300) & 1;
     int hr = S.h24 ? a.h : (a.h % 12 == 0 ? 12 : a.h % 12);
-    char hh[4], mm[4]; snprintf(hh, sizeof hh, S.h24 ? "%02d" : "%d", hr); snprintf(mm, sizeof mm, "%02d", a.m);
+    char hh[8], mm[8]; snprintf(hh, sizeof hh, S.h24 ? "%02d" : "%d", hr); snprintf(mm, sizeof mm, "%02d", (int)a.m);
     uint16_t tc = a.on ? T->txt : T->dim;
     bool ed = editMode && sel;
     int x = 10;
@@ -289,7 +292,7 @@ void pageCalendar() {
   int y = t.tm_year + 1900, m = t.tm_mon + calOffset;
   while (m < 0) { m += 12; y--; } while (m > 11) { m -= 12; y++; }
   const char* MN[] = {"January","February","March","April","May","June","July","August","September","October","November","December"};
-  char b[24]; snprintf(b, sizeof b, "%s %d", MN[m], y);
+  char b[40]; snprintf(b, sizeof b, "%s %d", MN[m], y);
   txt(b, 80, 8, 2, T->txt, MC_DATUM);
   txt("<", 6, 8, 2, T->dim, ML_DATUM); txt(">", 154, 8, 2, T->dim, MR_DATUM);
   const char* L = "SMTWTFS";
@@ -307,7 +310,7 @@ void pageCalendar() {
     else txt(b, cx, cy, 1, past ? T->dim : (col == 0 || col == 6) ? mixc(T->acc, T->txt, 140) : T->txt, MC_DATUM);
     if (!past && (alDays >> col & 1)) spr.drawPixel(cx, cy + 5, T->acc);
   }
-  if (calOffset == 0) { snprintf(b, sizeof b, "day %d \x07 week %d", t.tm_yday + 1, (t.tm_yday + 7 - (t.tm_wday + 6) % 7) / 7); txt(b, 80, 108, 1, T->dim, BC_DATUM); }
+  if (calOffset == 0) { snprintf(b, sizeof b, "day %d \x07 week %d", t.tm_yday + 1, isoWeek(t)); txt(b, 80, 108, 1, T->dim, BC_DATUM); }
 }
 
 // ═══ BREATHE ════════════════════════════════════════════════════════════════
@@ -350,7 +353,7 @@ void pagePower() {
   char b[40];
   if (!R.hasBatt) {
     txt("No battery detected", 80, 34, 2, T->txt, MC_DATUM);
-    snprintf(b, sizeof b, "GPIO1 reads %.2f V", R.vLive); txt(b, 80, 54, 1, T->sub, MC_DATUM);
+    snprintf(b, sizeof b, "GPIO%d reads %.2f V", PIN_BATT, R.vLive); txt(b, 80, 54, 1, T->sub, MC_DATUM);
     txt("check divider / BATT_DIVIDER", 80, 68, 1, T->sub, MC_DATUM);
     return;
   }
@@ -366,7 +369,7 @@ void pagePower() {
   if (battRate() > .02f) snprintf(b, sizeof b, "avg %.1fmA", battAvgMa()); else strcpy(b, "avg --");
   txt(b, 6, 55, 1, T->sub);
   if (tot > 60) {                                            // time split bar
-    int x = 70, w = 86, wa = w * R.awakeS / tot, wl = w * R.lightS / tot;
+    int x = 70, w = 86, wa = (int)((uint64_t)w * R.awakeS / tot), wl = (int)((uint64_t)w * R.lightS / tot);
     spr.fillRect(x, 55, wa, 6, T->pri); spr.fillRect(x + wa, 55, wl, 6, T->acc); spr.fillRect(x + wa + wl, 55, w - wa - wl, 6, T->dim);
   }
   card(4, 64, 152, 46, 8, T->card);
@@ -464,7 +467,7 @@ void pageAbout() {
   if (netState == NET_ONLINE) snprintf(b, sizeof b, "%s \x07 " HOSTNAME ".local", ipStr);
   else snprintf(b, sizeof b, "%s \x07 Wi-Fi %s", S.city, WIFI_TXT[S.wifiMode]);
   txt(b, 80, 92, 1, T->sub, MC_DATUM);
-  txt("ESP32-C3 \x07 ST7735 \x07 core " CORE_STR, 80, 104, 1, T->dim, MC_DATUM);
+  txt(BOARD_NAME " \x07 " PANEL_NAME " \x07 core " CORE_STR, 80, 104, 1, T->dim, MC_DATUM);
 }
 
 // ═══ Overlays ═══════════════════════════════════════════════════════════════
@@ -542,7 +545,7 @@ void drawOtaScreen() {
 
 // ═══ Full-screen web-panel / Wi-Fi-setup pages (with QR) ════════════════════
 extern volatile bool netPortalReq;   // defined in s_actions.h
-extern String wifiSsid;
+extern char wifiSsid[33];
 extern bool servicesUp;               // defined in s_net.h
 void drawPanelScreen() {
   char b[64];
@@ -562,7 +565,7 @@ void drawPanelScreen() {
     int dots = (millis() / 350) % 4; char d[5] = "";
     for (int i = 0; i < dots; i++) strcat(d, ".");
     if (netState == NET_FAIL) { txt("Wi-Fi not reachable", 80, 58, 2, COL_WARN, MC_DATUM); txt("tap to close", 80, 82, 1, T->sub, MC_DATUM); }
-    else { snprintf(b, sizeof b, "Connecting%s", d); txt(b, 80, 58, 2, T->txt, MC_DATUM); txt(wifiSsid.c_str(), 80, 80, 1, T->sub, MC_DATUM); txt("tap = cancel", 80, 112, 1, T->dim, MC_DATUM); }
+    else { snprintf(b, sizeof b, "Connecting%s", d); txt(b, 80, 58, 2, T->txt, MC_DATUM); txt(wifiSsid, 80, 80, 1, T->sub, MC_DATUM); txt("tap = cancel", 80, 112, 1, T->dim, MC_DATUM); }
   }
 }
 void drawPortalScreen() {
@@ -634,7 +637,7 @@ void drawWakeScene(float p, int mode, int32_t left, uint8_t ai) {
     spr.fillSmoothCircle(cx, cy, r + 6, mixc(col, bg, 70), bg);
     spr.fillSmoothCircle(cx, cy, r, col, bg);
   }
-  char b[24]; struct tm tm; localNow(tm); fmtHM(b, sizeof b, tm.tm_hour, tm.tm_min, S.h24);
+  char b[40]; struct tm tm; localNow(tm); fmtHM(b, sizeof b, tm.tm_hour, tm.tm_min, S.h24);
   txtGlow(b, 80, 44, 6, COL_WHITE, mid);
   const char* label = (ai < ALARM_N && alName[ai][0]) ? alName[ai] : WK_GREET[mode];
   txtFit(label, 80, 84, 2, COL_WHITE, 148, MC_DATUM);

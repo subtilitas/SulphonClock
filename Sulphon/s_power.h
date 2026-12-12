@@ -20,17 +20,27 @@ void displayWake() {                      // SLPOUT: only 5 ms before accepting 
   if (!R.panelAsleep) return;
   tft.writecommand(0x11); delay(6); R.panelAsleep = false;
 }
+bool displayUp = false;                               // the SPI bus and the panel were initialised in this boot
+static void tftBusRestart() { tftSpi(tft, 0).end(); tftSpi(tft, 0).begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS); }
+static void tftPanelInit() { tft.init(); tft.setRotation(DISPLAY_ROTATION); tft.fillScreen(TFT_BLACK); }
+static inline void tftRstRelease() {
+#if TFT_RST >= 0
+  gpio_hold_dis((gpio_num_t)TFT_RST);
+#endif
+}
 void displayInitFull() {
   frameInvalidate();
-  SPI.end();                                          // light sleep leaves the SPI clock/pin-mux dead while SPI.begin() thinks it is up (no-op) -> white screen
-  SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);    // bring the bus up ourselves first (v10-proven order; boot-time tft.init() alone is flaky on this build)
+  tftBusRestart();                                    // light sleep leaves the SPI clock/pin-mux dead while SPI.begin() thinks it is up (no-op) -> white screen;
+                                                      // bring the bus up ourselves first (v10-proven order; boot-time tft.init() alone is flaky on the C3 build)
   pinMode(TFT_CS, OUTPUT); digitalWrite(TFT_CS, HIGH);
-  gpio_hold_dis((gpio_num_t)TFT_CS); gpio_hold_dis((gpio_num_t)TFT_RST);
-  tft.init(); tft.setRotation(1); tft.fillScreen(TFT_BLACK);
+  gpio_hold_dis((gpio_num_t)TFT_CS); tftRstRelease();
+  tftPanelInit();
+#if SULPHON_BOARD == BOARD_C3_SUPERMINI
   delay(40);                                          // the first init after power/sleep is flaky on this panel (that is why a
-  SPI.end(); SPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);    // second init always "repairs" it): do the second one ourselves, every time
-  tft.init(); tft.setRotation(1); tft.fillScreen(TFT_BLACK);
-  R.panelValid = true; R.panelAsleep = false;
+  tftBusRestart();                                    // second init always "repairs" it): do the second one ourselves, every time
+  tftPanelInit();
+#endif
+  R.panelValid = true; R.panelAsleep = false; displayUp = true;
 }
 // After deep sleep: re-attach the SPI bus without resetting the panel
 bool displayFastResume() {
@@ -38,11 +48,14 @@ bool displayFastResume() {
 #if FAST_DISPLAY_RESUME
   if (!R.panelValid || !R.panelAsleep) return false;
   pinMode(TFT_CS, OUTPUT);  digitalWrite(TFT_CS, HIGH);
+#if TFT_RST >= 0
   pinMode(TFT_RST, OUTPUT); digitalWrite(TFT_RST, HIGH);
+#endif
   pinMode(TFT_DC, OUTPUT);  digitalWrite(TFT_DC, HIGH);
-  gpio_hold_dis((gpio_num_t)TFT_CS); gpio_hold_dis((gpio_num_t)TFT_RST);
+  gpio_hold_dis((gpio_num_t)TFT_CS); tftRstRelease();
   tftSpi(tft, 0).begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);   // explicit SS like the proven boot path
-  tft.setRotation(1);                     // re-sends MADCTL, restores width/height
+  tft.setRotation(DISPLAY_ROTATION);      // re-sends MADCTL, restores width/height
+  displayUp = true;
   displayWake();
   return true;
 #else
@@ -151,6 +164,47 @@ void driftCorrect(int64_t sleptUs) {
 static int64_t epochUs() { struct timeval tv; gettimeofday(&tv, nullptr); return (int64_t)tv.tv_sec * 1000000 + tv.tv_usec; }
 
 // ═══ Pin parking ════════════════════════════════════════════════════════════
+#if SULPHON_BOARD == BOARD_ES3C28P
+// Backlight on LEDC, WS2812 on one pin, the audio path owns its pins. PIN_TP_INT and PIN_KEY are the wake sources.
+void pinsAwake() {
+  gpio_hold_dis((gpio_num_t)PIN_BL);
+  pwmBegin(pwmBL); pwmWrite(pwmBL, 0);
+  ledWriteRaw(0, 0, 0);
+}
+static void parkCommon() {
+  ledsOffNow(); audioStop();
+  pwmEnd(pwmBL); pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, LOW);
+  pinMode(PIN_NEO, OUTPUT); digitalWrite(PIN_NEO, LOW);
+}
+void pinsForLightSleep() {
+  parkCommon();
+  lightSleepKeep(PIN_BL); lightSleepKeep(PIN_NEO); lightSleepKeep(PIN_AMP_EN);
+  lightSleepKeep(PIN_TP_INT); lightSleepKeep(PIN_KEY); lightSleepKeep(PIN_TP_RST);
+  lightSleepKeep(TFT_CS); lightSleepKeep(TFT_DC); lightSleepKeep(TFT_SCLK); lightSleepKeep(TFT_MOSI);
+}
+void pinsForDeepSleep() {
+  parkCommon();
+  pinMode(TFT_CS, OUTPUT); digitalWrite(TFT_CS, HIGH);
+  const uint8_t held[] = {PIN_BL, PIN_NEO, PIN_AMP_EN, PIN_TP_RST, (uint8_t)TFT_CS};
+  for (uint8_t p : held) gpio_hold_en((gpio_num_t)p);
+  deepHoldDigital(true);
+}
+void pinsReleaseHolds() {
+  pinMode(PIN_BL, OUTPUT); digitalWrite(PIN_BL, LOW);
+  const uint8_t held[] = {PIN_BL, PIN_NEO, PIN_AMP_EN, PIN_TP_RST, (uint8_t)TFT_CS};
+  for (uint8_t p : held) gpio_hold_dis((gpio_num_t)p);
+  deepHoldDigital(false);
+}
+// Wake sources: a finger on the screen pulls PIN_TP_INT LOW, the BOOT key pulls PIN_KEY LOW.
+static void padWakeLightOn()  { gpio_wakeup_enable((gpio_num_t)PIN_TP_INT, GPIO_INTR_LOW_LEVEL); gpio_wakeup_enable((gpio_num_t)PIN_KEY, GPIO_INTR_LOW_LEVEL); }
+static void padWakeLightOff() { gpio_wakeup_disable((gpio_num_t)PIN_TP_INT); gpio_wakeup_disable((gpio_num_t)PIN_KEY); }
+static esp_err_t padWakeDeep() {                    // both pins are RTC pins (GPIO0..21)
+  esp_err_t e = esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TP_INT, 0);
+  if (e == ESP_OK) e = esp_sleep_enable_ext1_wakeup(1ULL << PIN_KEY, ESP_EXT1_WAKEUP_ALL_LOW);
+  return e;
+}
+static void padPrepDeep() {}
+#else
 void pinsAwake() {                                  // (re)attach PWM outputs
   pwmBegin(pwmR); pwmBegin(pwmG); pwmBegin(pwmBZ);
   pinMode(PIN_BL, OUTPUT);                          // backlight is plain on/off GPIO, never LEDC (see blDrive)
@@ -194,6 +248,17 @@ void pinsReleaseHolds() {
   gpio_hold_dis((gpio_num_t)TFT_CS); gpio_hold_dis((gpio_num_t)TFT_RST);
   deepHoldDigital(false);
 }
+static void padWakeLightOn()  { gpio_wakeup_enable((gpio_num_t)PIN_TOUCH, GPIO_INTR_HIGH_LEVEL); }
+static void padWakeLightOff() { gpio_wakeup_disable((gpio_num_t)PIN_TOUCH); }
+static esp_err_t padWakeDeep() { return esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH, ESP_GPIO_WAKEUP_GPIO_HIGH); }
+static void padPrepDeep() {
+  gpio_hold_dis((gpio_num_t)PIN_TOUCH);
+  pinMode(PIN_TOUCH, INPUT);                          // high-Z, let the TTP223 drive (v10-proven)
+  gpio_sleep_set_pull_mode((gpio_num_t)PIN_TOUCH, GPIO_PULLDOWN_ONLY);   // sleep-side pull
+}
+#endif
+// A wake by the pad: GPIO wake (light sleep, C3 deep sleep) or EXT0/EXT1 (ESP32-S3 deep sleep)
+static inline bool wokeByPad(esp_sleep_wakeup_cause_t c) { return c == ESP_SLEEP_WAKEUP_GPIO || c == ESP_SLEEP_WAKEUP_EXT0 || c == ESP_SLEEP_WAKEUP_EXT1; }
 
 // ═══ Persistent power diagnostics (flash: survives resets / USB / deep sleep) ═══
 // Read with the serial command `diag`. Written at every sleep entry and every timer wake.
@@ -239,12 +304,12 @@ void diagPrint() {
 // ═══ Sleep primitives ═══════════════════════════════════════════════════════
 esp_sleep_wakeup_cause_t lightSleep(uint64_t us) {
   touchDetach();
-  if (digitalRead(PIN_TOUCH)) { touchAttach(); return ESP_SLEEP_WAKEUP_GPIO; }
+  if (padDown()) { touchAttach(); return ESP_SLEEP_WAKEUP_GPIO; }
   bool tapDown = false;
-  gpio_wakeup_enable((gpio_num_t)PIN_TOUCH, GPIO_INTR_HIGH_LEVEL);
+  padWakeLightOn();
   esp_err_t ge = esp_sleep_enable_gpio_wakeup();
   if (ge != ESP_OK) slog("gpio wake cfg err %d", (int)ge);
-  tapDown = digitalRead(PIN_TOUCH);                 // tap already in progress at sleep entry
+  tapDown = padDown();                              // tap already in progress at sleep entry
   esp_sleep_enable_timer_wakeup(us);
   // Serial.flush() removed (v12.1): HWCDC::flush() hangs forever on core 2.0.12 when no
   // host is draining the TX ring (light sleep kills the USB link first) — the first
@@ -253,12 +318,13 @@ esp_sleep_wakeup_cause_t lightSleep(uint64_t us) {
   esp_err_t e = esp_light_sleep_start();
   int64_t slept = epochUs() - t0;
   esp_sleep_wakeup_cause_t c = e == ESP_OK ? esp_sleep_get_wakeup_cause() : ESP_SLEEP_WAKEUP_UNDEFINED;
-  gpio_wakeup_disable((gpio_num_t)PIN_TOUCH);
+  padWakeLightOff();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  slog("slp %dms c=%d pin=%d", (int)(slept / 1000), (int)c, digitalRead(PIN_TOUCH));
-  if (c != ESP_SLEEP_WAKEUP_GPIO && digitalRead(PIN_TOUCH)) c = ESP_SLEEP_WAKEUP_GPIO;   // pin high post-wake = tap, whatever the cause register says
+  bool pad = padDown();
+  slog("slp %dms c=%d pin=%d", (int)(slept / 1000), (int)c, pad);
+  if (c != ESP_SLEEP_WAKEUP_GPIO && pad) c = ESP_SLEEP_WAKEUP_GPIO;   // pad down post-wake = tap, whatever the cause register says
   touchAttach();
-  if (tapDown && c == ESP_SLEEP_WAKEUP_GPIO && digitalRead(PIN_TOUCH)) {
+  if (tapDown && c == ESP_SLEEP_WAKEUP_GPIO && pad) {
     G.down = true; G.downT = millis();              // reconstruct the press the ISR missed
   }
   if (e != ESP_OK) { slog("light sleep err %d", (int)e); delay(30); }
@@ -274,9 +340,9 @@ uint64_t sleepBudgetUs() {
 }
 bool ntpDue() {
   uint32_t n = nowS();
-  if (S.wifiMode == WM_OFF || !wifiSsid.length()) return false;
-  if (R.lastNtpTry && n - R.lastNtpTry < 2UL * 3600) return false;
-  uint32_t every = fabsf(R.ppm) > 0 && R.ppm != 0 ? 12UL * 3600 : 6UL * 3600;
+  if (S.wifiMode == WM_OFF || !wifiSsid[0]) return false;
+  if (R.lastNtpTry && n - R.lastNtpTry < min<uint32_t>(2UL * 3600, NTP_EVERY_S)) return false;
+  uint32_t every = R.ppm != 0 ? 2 * NTP_EVERY_S : NTP_EVERY_S;   // a learned drift correction halves the sync rate
   return !R.timeSynced || n - R.lastNtp > every;
 }
 void headlessNtp() {
@@ -293,8 +359,8 @@ void enterDeepSleep(uint64_t us) {                  // returns only if it could 
   dStage(1);
   touchDetach();
   uint32_t t = millis();
-  while (digitalRead(PIN_TOUCH) && millis() - t < 3000) delay(10);
-  if (digitalRead(PIN_TOUCH)) { dStage(11); touchAttach(); return; }
+  while (padDown() && millis() - t < 3000) delay(10);
+  if (padDown()) { dStage(11); touchAttach(); return; }
   dStage(2);
   if (settingsDirty) saveSettingsNow();
   dStage(3);
@@ -302,21 +368,19 @@ void enterDeepSleep(uint64_t us) {                  // returns only if it could 
   dStage(4);
   pinsForDeepSleep();
   dStage(5);
-  gpio_hold_dis((gpio_num_t)PIN_TOUCH);
-  pinMode(PIN_TOUCH, INPUT);                          // high-Z, let the TTP223 drive (v10-proven)
-  gpio_sleep_set_pull_mode((gpio_num_t)PIN_TOUCH, GPIO_PULLDOWN_ONLY);   // sleep-side pull
+  padPrepDeep();
   delay(30);                                          // let the pad/pull settle (v10 had 20 ms)
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  esp_err_t e = esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  esp_err_t e = padWakeDeep();
   if (e != ESP_OK) {
     dStage(12); slog("deep wake rejected %d", (int)e);
     pinsReleaseHolds(); pinsAwake(); touchAttach(); return;
   }
   if (us) esp_sleep_enable_timer_wakeup(us);
-  if (digitalRead(PIN_TOUCH)) {                       // straggler press while arming — abort, don't sleep-cycle
+  if (padDown()) {                                    // straggler press while arming — abort, don't sleep-cycle
     delay(30);                                        // TTP223 output-lag guard
-    if (digitalRead(PIN_TOUCH)) {
-      pinsReleaseHolds(); pinsAwake(); displayWake(); touchAttach(); return;
+    if (padDown()) {
+      pinsReleaseHolds(); pinsAwake(); if (displayUp) displayWake(); touchAttach(); return;
     }
   }
   R.deepSleeps++; R.sleepStartUs = epochUs(); diagSave();
@@ -328,12 +392,11 @@ void enterDeepSleep(uint64_t us) {                  // returns only if it could 
 
 // ═══ Headless chime (from deep-sleep timer wake, screen stays dark) ═════════
 void headlessChime() {
-  gpio_hold_dis((gpio_num_t)PIN_BUZZ);
-  pwmBegin(pwmBZ);
+  sndOutOn();
   struct tm t; localNow(t); R.lastChimeHour = t.tm_hour;
   JINGLE(SFX_HOUR);
   uint32_t s = millis(); while (snd.active && millis() - s < 1500) { sndUpdate(); delay(2); }
-  sndStop();
+  sndStop(); sndOutOff();
 }
 
 // ═══ Sleep cycle (from the awake loop) ══════════════════════════════════════
@@ -373,22 +436,26 @@ void sleepCycle() {
     if (us < 20000) us = 20000;
     esp_sleep_wakeup_cause_t c = lightSleep(us);
     awakeSince = millis();                             // the light sleep itself was counted in lightS
-    if (c ==ESP_SLEEP_WAKEUP_GPIO || (c == ESP_SLEEP_WAKEUP_UNDEFINED && digitalRead(PIN_TOUCH))) { R.touchWakes++; break; }
-    if (c == ESP_SLEEP_WAKEUP_UNDEFINED && !digitalRead(PIN_TOUCH)) {   // lightSleep() failed without waking
+    bool padNow = c == ESP_SLEEP_WAKEUP_UNDEFINED && padDown();
+    if (c == ESP_SLEEP_WAKEUP_GPIO || padNow) { R.touchWakes++; break; }
+    if (c == ESP_SLEEP_WAKEUP_UNDEFINED) {            // lightSleep() failed without waking
       if (++fails >= 10) { slog("sleep fail cap, waking"); break; }
     } else fails = 0;
     R.wakes++;
     battSample(true); diagSave();
-    if (chimeDue()) { pwmBegin(pwmBZ); serviceEvents(); uint32_t s = millis(); while (snd.active && millis() - s < 1500) { sndUpdate(); delay(2); } sndStop(); parkOutputLow(pwmBZ); }
+    if (chimeDue()) {
+      sndOutOn(); serviceEvents();
+      if (!ring) { uint32_t s = millis(); while (snd.active && millis() - s < 1500) { sndUpdate(); delay(2); } sndStop(); sndOutOff(); }   // an alarm that started in the same second keeps its tone
+    }
     serviceEvents();
-    if (ntpDue()) headlessNtp();
+    if (ntpDue()) { headlessNtp(); serviceEvents(); }  // an alarm that came due during the sync (up to 47 s) still rings
     if (ring || wakeRequest || sunriseActive()) break;
     (void)offStart;
   }
   // ── resume: picture first, then light ──
   uint32_t w0 = millis();
   pinsAwake();
-  slog("sc resume pin=%d", digitalRead(PIN_TOUCH));
+  slog("sc resume pin=%d", (int)padDown());
   netOffReq = false;
   displayInitFull();                    // SLPOUT alone left a white screen after light sleep: re-init the panel on every wake
   touchSwallowCurrent();
@@ -400,6 +467,7 @@ void sleepCycle() {
   netRequestSmart();
 }
 
+bool battCritical();
 void powerManage() {
   if (wakeRequest) { wakeRequest = false; lastAct = millis(); if (pw != PW_ON) pw = PW_ON; blTarget = blTargetOn(); }
   float sp;
@@ -412,7 +480,7 @@ void powerManage() {
     lastAct = millis(); pw = PW_ON; blTarget = ring ? 255 : blTargetOn(); return;
   }
   if (pw == PW_ON) blTarget = blTargetOn();
-  uint16_t to = TIMEOUTS[S.timeoutIdx];
+  uint16_t to = TIMEOUTS[battCritical() ? 0 : S.timeoutIdx];   // critical battery: shortest timeout, without changing the setting
   if (page == P_GAME && fl.started && fl.alive) to = max<uint16_t>(to, 30);
   if (!to || G.down) return;
   uint32_t idle = millis() - lastAct;

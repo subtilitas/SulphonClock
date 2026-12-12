@@ -56,24 +56,36 @@ static void bdSpace(bool face) {             // face: content coords on the slid
 static inline void bdPx(int x, int y, uint16_t c, uint8_t a) {
   int ax = x + bdOX, ay = y + bdOY;
   if (a < 8 || ax < bdCX0 || ax >= bdCX1 || ay < bdCY0 || ay >= bdCY1) return;
-  uint16_t* p = fbP + ay * W + ax;
-  uint16_t v = a >= 248 ? c : blend565(c, (uint16_t)((*p >> 8) | (*p << 8)), a);
-  *p = (uint16_t)((v >> 8) | (v << 8));
+  fbCell(ax, ay, c, a);
 }
-// round-capped line, distances in 1/16 px, no floats per pixel
+// round-capped line, distances in 1/16 px, no floats per pixel. It rasterises at panel resolution: the end points map
+// through KX/KY, the width through KS, and the loops run over native pixels.
 static void bdCap(float fax, float fay, float fbx, float fby, float wd, uint16_t col, uint8_t al = 255) {
-  int ax = (int)(fax * 16), ay = (int)(fay * 16), bx = (int)(fbx * 16), by = (int)(fby * 16), r = (int)(wd * 8);
+  const int oX = nX(bdOX) * 16, oY = nY(bdOY) * 16;
+  int ax = (int)(fax * 16 * KX) + oX, ay = (int)(fay * 16 * KY) + oY, bx = (int)(fbx * 16 * KX) + oX, by = (int)(fby * 16 * KY) + oY, r = (int)(wd * 8 * KS);
   int ro = r + 8, ri = max(0, r - 8), ro2 = ro * ro, ri2 = ri * ri, span = max(1, ro2 - ri2);
-  int x0 = max((min(ax, bx) - ro) >> 4, bdCX0 - bdOX), x1 = min((max(ax, bx) + ro) >> 4, bdCX1 - bdOX - 1);
-  int y0 = max((min(ay, by) - ro) >> 4, bdCY0 - bdOY), y1 = min((max(ay, by) + ro) >> 4, bdCY1 - bdOY - 1);
+  int x0 = max((min(ax, bx) - ro) >> 4, nX(bdCX0)), x1 = min((max(ax, bx) + ro) >> 4, nX(bdCX1) - 1);
+  int y0 = max((min(ay, by) - ro) >> 4, nY(bdCY0)), y1 = min((max(ay, by) + ro) >> 4, nY(bdCY1) - 1);
   int dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
   for (int py = y0; py <= y1; py++) {
-    int qy = py * 16 + 8 - ay;
+    int qy = py * 16 + 8 - ay; uint16_t* row = fbP + py * FBW;
     for (int px = x0; px <= x1; px++) {
       int qx = px * 16 + 8 - ax, t = qx * dx + qy * dy, ex = qx, ey = qy;
-      if (L2 && t > 0) { if (t >= L2) { ex = qx - dx; ey = qy - dy; } else { ex = qx - dx * t / L2; ey = qy - dy * t / L2; } }
+      if (L2 && t > 0) {
+        if (t >= L2) { ex = qx - dx; ey = qy - dy; }
+#if UI_SCALED
+        else { ex = qx - (int)((int64_t)dx * t / L2); ey = qy - (int)((int64_t)dy * t / L2); }   // lines are twice as long here: dx * t passes 2^31
+#else
+        else { ex = qx - dx * t / L2; ey = qy - dy * t / L2; }
+#endif
+      }
       int d2 = ex * ex + ey * ey;
-      if (d2 < ro2) bdPx(px, py, col, (uint8_t)(((d2 <= ri2 ? 255 : (ro2 - d2) * 255 / span) * al) >> 8));
+      if (d2 >= ro2) continue;
+      uint8_t a = (uint8_t)(((d2 <= ri2 ? 255 : (ro2 - d2) * 255 / span) * al) >> 8);
+      if (a < 8) continue;
+      uint16_t* p = row + px;
+      uint16_t v = a >= 248 ? col : blend565(col, (uint16_t)((*p >> 8) | (*p << 8)), a);
+      *p = (uint16_t)((v >> 8) | (v << 8));
     }
   }
 }
@@ -415,7 +427,7 @@ static void bdAnimate(float dt, float g) {
     if (bm.vy < 0 && bm.h <= bm.surf) { bm.h = bm.surf; bm.air = false; bm.vy = 0; bm.vx = 0; bm.land = .14f; if (bm.world) bdDust(bm.x, BD_GY - bm.h, 4); }
   }
   if (bm.land > 0) { bm.land -= dt; bp.crouch = max(bp.crouch, .45f * (bm.land / .14f)); }
-  bm.legs = bp.legs ? bp.legs : bm.air ? L_AIR : bm.moving ? L_WALK : (bp.kick && !bp.front) ? L_TAP : bp.front ? L_FRONT : L_STAND;
+  bm.legs = bp.legs ? bp.legs : (uint8_t)(bm.air ? L_AIR : bm.moving ? L_WALK : (bp.kick && !bp.front) ? L_TAP : bp.front ? L_FRONT : L_STAND);
   bm.front = bp.front; bm.kick = bp.kick; bm.umb = bp.umb; bm.eyes = bp.eyes;
   bm.shiver += ((bp.shiver) - bm.shiver) * min(1.f, dt * 4);
   float k = 1 - expf(-dt * 14), kh = 1 - expf(-dt * 20);
@@ -469,7 +481,7 @@ static void bdSkyUpdate(float dt, bool sleepy) {
   BdMan& w = crew[0].m;
   for (int bi = 0; bi < 2; bi++) {          // two birds land on the digits, the crate or his hat, and flee when he comes
     BdBird& b = bdBirds[bi]; BdBird& o = bdBirds[1 - bi];
-    b.t += dt; b.flap += dt * 22;
+    b.t += dt; b.flap = fmodf(b.flap + dt * 22, 6.2831853f);
     if (b.st == B_AWAY) {
       if (sleepy || wx || (b.wait -= dt) > 0) continue;
       struct Spot { uint8_t pk; int8_t d; } sp[8]; int n = 0; bool oOn = o.st != B_AWAY && o.st != B_FLEE;
@@ -874,8 +886,8 @@ void faceBuilder(const struct tm& tIn, float secFIn) {
     spr.fillRect(0, BD_GY, W, CH - BD_GY, bdGround);
   }
   if (elev < -4 || !bdSkyOn) {               // stars, twinkling in quarter-second steps so few pixels change per frame
-    uint32_t q = ms / 250;
-    for (auto& st : bdStars) { float a = .25f + .3f * sinf(q * .27f + st.p * .0246f); bdPx(st.x, st.y, sleepy ? T->sub : COL_WHITE, (uint8_t)(255 * a)); }
+    float qp = (float)fmod((ms / 250) * 0.27, 6.283185307179586);   // phase kept below 2 pi: float precision does not degrade with uptime
+    for (auto& st : bdStars) { float a = .25f + .3f * sinf(qp + st.p * .0246f); bdPx(st.x, st.y, sleepy ? T->sub : COL_WHITE, (uint8_t)(255 * a)); }
   }
   if (bdFlash > 0) { uint16_t fl = mixc(C565(200, 210, 255), bdBg(30), (uint8_t)(bdFlash * 300)); spr.fillRect(0, 0, W, BD_GY, fl); }
   bdDrawSky(t);
@@ -1109,7 +1121,7 @@ void builderDemo(bool on) {
 // console: "bd rain|drizzle|storm|snow|clear|auto", "bd fire", "bd sit"
 void bdDebug(const char* c, const char* c2) {
   if (!c) return;
-  if (!strcmp(c, "time") && c2) { int h = 0, m = 0, sec = 0; if (!strcmp(c2, "off")) { bdFake = false; bdScale = 1; } else if (sscanf(c2, "%d:%d:%d", &h, &m, &sec) >= 2) bdTimeTo(h, m, sec); }
+  if (!strcmp(c, "time") && c2) { int h = 0, m = 0, sec = 0; if (!strcmp(c2, "off")) { bdFake = false; bdScale = 1; } else if (sscanf(c2, "%d:%d:%d", &h, &m, &sec) >= 2) bdTimeTo(constrain(h, 0, 23), constrain(m, 0, 59), constrain(sec, 0, 59)); }
   else if (!strcmp(c, "slow") && c2) { bdScale = constrain(atof(c2), .05f, 4.f); if (!bdFake && bdScale != 1) { bdFake = true; bdFakeT = (double)time(nullptr); } }
   else if (!strcmp(c, "rush")) { bdWxMode = 1; bdTimeTo(19, 59, 47); }
   else if (!strcmp(c, "night")) bdTimeTo(23, 40, 51);

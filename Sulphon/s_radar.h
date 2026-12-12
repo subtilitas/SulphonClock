@@ -86,7 +86,8 @@ static void rdCsiCb(void*, wifi_csi_info_t* info) {
   csScore[h % RD_HIST] = csMotion; csHead = h + 1;
 }
 void rdStart() {
-  memcpy(rdBssid, WiFi.BSSID(), 6);
+  { const uint8_t* bs = WiFi.BSSID(); if (bs) memcpy(rdBssid, bs, 6); else memset(rdBssid, 0, 6); }   // null while not associated
+  rdRateN = 0; csRateN = 0; rdRateT = 0; rdRate = 0; csRate = 0;
   csHead = 0; csBase = 0; csMotion = 0; csPrevOk = false; csLock = -1; csMacK = 0; csSeen = 0;
   { wifi_csi_config_t c; memset(&c, 0, sizeof c); c.lltf_en = true; c.htltf_en = true; c.stbc_htltf2_en = true; c.ltf_merge_en = true; c.channel_filter_en = true;
     esp_wifi_set_csi_config(&c); esp_wifi_set_csi_rx_cb(rdCsiCb, nullptr); esp_wifi_set_csi(true); }
@@ -163,7 +164,7 @@ static uint16_t csColF(uint8_t v) {                      // deep blue -> teal ->
   float q = (f - .5f) * 2; return C565((uint8_t)(20 + 235 * q), (uint8_t)(174 + 70 * q), (uint8_t)(210 - 50 * q));
 }
 void pageRadar() {
-  if (!wifiSsid.length()) { txt("Set up Wi-Fi first", 80, 50, 2, T->sub, MC_DATUM); return; }
+  if (!wifiSsid[0]) { txt("Set up Wi-Fi first", 80, 50, 2, T->sub, MC_DATUM); return; }
   if (!rdArmed || millis() - rdEnterAt >= RD_MAX_MS) {     // idle screen: a sleeping sweep
     bool paused = rdArmed;
     uint32_t ms = millis(); float a = wave(ms, 500.f);

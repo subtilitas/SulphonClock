@@ -10,6 +10,8 @@
   #define ESP_ARDUINO_VERSION_MAJOR 2
 #endif
 #define CORE3 (ESP_ARDUINO_VERSION_MAJOR >= 3)
+#define STR_(x) #x
+#define STR(x) STR_(x)
 
 // ─── LEDC (PWM) ─────────────────────────────────────────────────────────────
 // C3 LEDC: channel pairs (0,1)(2,3)(4,5) share a timer. Backlight + LEDs run at
@@ -17,7 +19,7 @@
 // never disturb anything else.
 struct PwmOut { uint8_t pin, ch; uint32_t freq; bool on; };
 
-static void pwmBegin(PwmOut& p) {
+static inline void pwmBegin(PwmOut& p) {
   if (p.on) return;
 #if CORE3
   ledcAttachChannel(p.pin, p.freq, 8, p.ch);
@@ -35,7 +37,7 @@ static inline void pwmWrite(PwmOut& p, uint32_t d) {
   ledcWrite(p.ch, d);
 #endif
 }
-static void pwmFreq(PwmOut& p, uint32_t f) {
+static inline void pwmFreq(PwmOut& p, uint32_t f) {
   if (!p.on || !f || f == p.freq) return;
   p.freq = f;
 #if CORE3
@@ -44,7 +46,7 @@ static void pwmFreq(PwmOut& p, uint32_t f) {
   ledcChangeFrequency(p.ch, f, 8);
 #endif
 }
-static void pwmEnd(PwmOut& p) {
+static inline void pwmEnd(PwmOut& p) {
   if (!p.on) return;
 #if CORE3
   ledcDetach(p.pin);
@@ -55,7 +57,7 @@ static void pwmEnd(PwmOut& p) {
 }
 
 // ─── Hardware timer (for the blue-channel sigma-delta) ──────────────────────
-static hw_timer_t* hwTimerStart(uint32_t hz, void (*isr)()) {
+static inline hw_timer_t* hwTimerStart(uint32_t hz, void (*isr)()) {
 #if CORE3
   hw_timer_t* t = timerBegin(1000000);
   timerAttachInterrupt(t, isr);
@@ -68,7 +70,7 @@ static hw_timer_t* hwTimerStart(uint32_t hz, void (*isr)()) {
 #endif
   return t;
 }
-static void hwTimerStop(hw_timer_t*& t) {
+static inline void hwTimerStop(hw_timer_t*& t) {
   if (!t) return;
 #if !CORE3
   timerAlarmDisable(t);
@@ -86,7 +88,7 @@ static void hwTimerStop(hw_timer_t*& t) {
 
 // ─── SNTP ───────────────────────────────────────────────────────────────────
 // DNS with timeout (3-arg hostByName exists only on core 3.x)
-static bool wifiHostByName(const char* host, IPAddress& ip, uint32_t timeoutMs) {
+static inline bool wifiHostByName(const char* host, IPAddress& ip, uint32_t timeoutMs) {
 #if CORE3
   return WiFi.hostByName(host, ip, (int)timeoutMs) == 1;
 #else
@@ -94,7 +96,7 @@ static bool wifiHostByName(const char* host, IPAddress& ip, uint32_t timeoutMs) 
   return WiFi.hostByName(host, ip) == 1;
 #endif
 }
-static void sntpHalt() {
+static inline void sntpHalt() {
 #if CORE3
   esp_sntp_stop();
 #else
@@ -103,11 +105,11 @@ static void sntpHalt() {
 }
 
 // ─── GPIO sleep behaviour ───────────────────────────────────────────────────
-static void deepHoldDigital(bool on) {
+static inline void deepHoldDigital(bool on) {
   if (on) gpio_deep_sleep_hold_en(); else gpio_deep_sleep_hold_dis();
 }
 // pull: 0 = none, 1 = down, 2 = up. Applied only while in LIGHT sleep.
-static void lightSleepAsInput(uint8_t pin, uint8_t pull) {
+static inline void lightSleepAsInput(uint8_t pin, uint8_t pull) {
 #if SOC_GPIO_SUPPORT_SLP_SWITCH
   gpio_sleep_sel_en((gpio_num_t)pin);
   gpio_sleep_set_direction((gpio_num_t)pin, GPIO_MODE_INPUT);
@@ -117,7 +119,7 @@ static void lightSleepAsInput(uint8_t pin, uint8_t pull) {
 #endif
 }
 // Keep the awake configuration (output level / pulls) through LIGHT sleep
-static void lightSleepKeep(uint8_t pin) {
+static inline void lightSleepKeep(uint8_t pin) {
 #if SOC_GPIO_SUPPORT_SLP_SWITCH
   gpio_sleep_sel_dis((gpio_num_t)pin);
 #else

@@ -21,15 +21,15 @@ bool netWantStay() { return otaActive || otaWindowOpen() || radarWant() || (S.wi
 // ─── Credentials (own NVS namespace; migrates the ones v10 saved) ──────────
 void credsLoad() {
   Preferences np; np.begin("sulphonw", true);
-  wifiSsid = np.getString("ssid", ""); wifiPass = np.getString("pass", "");
+  strlcpy(wifiSsid, np.getString("ssid", "").c_str(), sizeof wifiSsid); strlcpy(wifiPass, np.getString("pass", "").c_str(), sizeof wifiPass);
   np.end();
 }
 void credsSave(const String& s, const String& p) {
-  wifiSsid = s; wifiPass = p;
+  strlcpy(wifiSsid, s.c_str(), sizeof wifiSsid); strlcpy(wifiPass, p.c_str(), sizeof wifiPass);
   Preferences np; np.begin("sulphonw", false); np.putString("ssid", s); np.putString("pass", p); np.end();
 }
 void credsMigrate() {
-  if (wifiSsid.length() || migrateDone) return;
+  if (wifiSsid[0] || migrateDone) return;
   migrateDone = true;
   WiFi.mode(WIFI_STA);
   wifi_config_t c; memset(&c, 0, sizeof(c));
@@ -70,7 +70,7 @@ bool waitConn(uint32_t ms) {
   return false;
 }
 bool netConnect() {
-  if (!wifiSsid.length()) return false;                     // no network saved: the setup portal opens only when asked (Settings > Wi-Fi setup)
+  if (!wifiSsid[0]) return false;                     // no network saved: the setup portal opens only when asked (Settings > Wi-Fi setup)
   netState = NET_CONNECTING;
   uint32_t t0 = millis();
   WiFi.persistent(false);
@@ -78,16 +78,16 @@ bool netConnect() {
   WiFi.setHostname(HOSTNAME);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);                       // known C3-SuperMini antenna fix
   bool fast = R.fastOk;
-  if (fast) WiFi.begin(wifiSsid.c_str(), wifiPass.c_str(), R.chan, R.bssid, true);
-  else      WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  if (fast) WiFi.begin(wifiSsid, wifiPass, R.chan, R.bssid, true);
+  else      WiFi.begin(wifiSsid, wifiPass);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   if (!waitConn(fast ? 4000 : 12000)) {
     if (!fast || netOffReq) { slog("Wi-Fi failed"); return false; }
     R.fastOk = false; WiFi.disconnect(); vTaskDelay(pdMS_TO_TICKS(100));
-    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str()); WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    WiFi.begin(wifiSsid, wifiPass); WiFi.setTxPower(WIFI_POWER_8_5dBm);
     if (!waitConn(12000)) { slog("Wi-Fi failed"); return false; }
   }
-  R.fastOk = true; memcpy(R.bssid, WiFi.BSSID(), 6); R.chan = WiFi.channel();
+  { const uint8_t* bs = WiFi.BSSID(); if (bs) { R.fastOk = true; memcpy(R.bssid, bs, 6); R.chan = WiFi.channel(); } else R.fastOk = false; }
   strncpy(ipStr, WiFi.localIP().toString().c_str(), sizeof(ipStr) - 1);
   slog("Wi-Fi up %lums %ddBm", (unsigned long)(millis() - t0), WiFi.RSSI());
   return true;
@@ -114,36 +114,46 @@ static time_t utcFromCivil(int y, int m, int d, int hh, int mi, int ss) {
   return (time_t)(days * 86400LL + hh * 3600 + mi * 60 + ss);
 }
 
-bool ntpUdpOnce(const char* host, uint32_t* secOut, uint32_t* fracOut, uint32_t msTimeout) {
+// One SNTP v4 exchange. The reply is accepted only if it is a server reply (mode 4) from a synchronised server
+// (leap indicator != 3, stratum 1..15) and echoes the random transmit timestamp of the request in its origin field.
+// Result: Unix seconds and the 32-bit binary fraction. NTP era 1 (after 7 Feb 2036) is unfolded.
+char ntpLastSrc[48] = "";                             // server that answered the last successful sync
+#define TIME_MIN_S 1700000000LL                        // 2023-11-14: anything earlier is not a valid clock
+#define TIME_MAX_S 4102444800LL                        // 2100-01-01
+bool ntpParse(const uint8_t* b, int n, const uint8_t* nonce, int64_t* unixOut, uint32_t* fracOut) {
+  if (n < 48) return false;
+  uint8_t li = b[0] >> 6, mode = b[0] & 7, stratum = b[1];
+  if (mode != 4 || li == 3 || stratum < 1 || stratum > 15) return false;
+  if (memcmp(b + 24, nonce, 8) != 0) return false;                 // not the answer to this request
+  uint32_t sec  = ((uint32_t)b[40] << 24) | ((uint32_t)b[41] << 16) | ((uint32_t)b[42] << 8) | b[43];
+  uint32_t frac = ((uint32_t)b[44] << 24) | ((uint32_t)b[45] << 16) | ((uint32_t)b[46] << 8) | b[47];
+  int64_t ntpS = sec;
+  if (!(sec & 0x80000000u)) ntpS += 0x100000000LL;                 // era 1: 2036-02-07 .. 2104
+  int64_t unixS = ntpS - 2208988800LL;
+  if (unixS < TIME_MIN_S || unixS > TIME_MAX_S) return false;
+  *unixOut = unixS; *fracOut = frac;
+  return true;
+}
+bool ntpUdpOnce(const char* host, int64_t* unixOut, uint32_t* fracOut, uint32_t msTimeout) {
   IPAddress ip;
   if (!wifiHostByName(host, ip, 4000)) { slog("NTP dns fail %s", host); return false; }
   WiFiUDP udp;
   if (!udp.begin(1234 + (esp_random() & 0x3FFF))) return false;
   uint8_t pkt[48]; memset(pkt, 0, sizeof pkt);
   pkt[0] = 0x23;                                       // LI=0 VN=4 Mode=3 client
+  uint8_t nonce[8]; esp_fill_random(nonce, sizeof nonce); memcpy(pkt + 40, nonce, 8);
   udp.beginPacket(ip, 123);
   bool sent = udp.write(pkt, 48) == 48 && udp.endPacket();
   bool ok = false;
   if (sent) {
-    // Some networks (parental/proxy routers) rewrite or inject UDP; log raw
-    // bytes on a rejected reply so the actual packet content is visible.
     uint32_t t = millis();
-    while (millis() - t < msTimeout) {
+    while (millis() - t < msTimeout && !ok) {
       int n = udp.parsePacket();
-      if (n >= 48) {
-        uint8_t b[64]; int got = n > 64 ? 64 : n; udp.read(b, got);
-        uint32_t sec  = ((uint32_t)b[40] << 24) | ((uint32_t)b[41] << 16) | ((uint32_t)b[42] << 8) | b[43];
-        uint32_t frac = ((uint32_t)b[44] << 24) | ((uint32_t)b[45] << 16) | ((uint32_t)b[46] << 8) | b[47];
-        int64_t unixS = (int64_t)sec - 2208988800LL;          // NTP era → Unix (2026 ≈ 1.79e9)
-        ok = unixS > 1700000000LL && unixS < 4000000000LL && (b[0] & 0x07) == 4;
-        if (!ok) {
-          slog("NTP jitter pkt len %d li-vn-mode %02X", n, b[0]);
-          slog("NTP tx %08X%08X org %08X%08X", (unsigned)sec, (unsigned)frac,
-               ((uint32_t)b[24] << 24 | (uint32_t)b[25] << 16 | (uint32_t)b[26] << 8 | b[27]),
-               ((uint32_t)b[28] << 24 | (uint32_t)b[29] << 16 | (uint32_t)b[30] << 8 | b[31]));
-        }
-        if (ok) { *secOut = sec; *fracOut = frac; }
-        break;
+      if (n > 0) {
+        uint8_t b[64]; int got = n > 64 ? 64 : n; got = udp.read(b, got);
+        ok = ntpParse(b, got, nonce, unixOut, fracOut);
+        if (!ok) slog("NTP reject %s len %d li-vn-mode %02X stratum %d", host, n, got > 0 ? b[0] : 0, got > 1 ? b[1] : 0);
+        continue;                                      // a rejected datagram does not end the wait
       }
       vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -153,7 +163,8 @@ bool ntpUdpOnce(const char* host, uint32_t* secOut, uint32_t* fracOut, uint32_t 
   return ok;
 }
 
-bool httpTimeFallback(uint32_t* secOut) {
+// Coarse fallback when UDP port 123 is blocked: the Date header of an HTTP reply (1 s resolution). Result: Unix seconds.
+bool httpTimeFallback(int64_t* unixOut) {
   WiFiClient cli;
   cli.setTimeout(5000);
   if (!cli.connect("api.open-meteo.com", 80, 5000)) { slog("HTTPFB connect fail"); return false; }
@@ -173,7 +184,7 @@ bool httpTimeFallback(uint32_t* secOut) {
   cli.stop();
   const char* dp = strstr(hdr.c_str(), "ate:");        // Date: or date:
   if (!dp) { slog("HTTPFB hdrs %.64s", hdr.c_str()); return false; }
-  dp += 4;
+  dp += 3;                                             // dp now points at the colon the format starts with
   int day, yr, hh, mi, ss; char mon[4] = { 0 };
   // e.g. ": Sun, 18 Oct 2026 21:59:49 GMT"
   int conv = sscanf(dp, ":%*[^,], %d %3s %d %d:%d:%d", &day, mon, &yr, &hh, &mi, &ss);
@@ -183,38 +194,46 @@ bool httpTimeFallback(uint32_t* secOut) {
   for (int i = 0; i < 12; i++) if (!strncmp(mon, MON[i], 3)) mo = i;
   if (mo < 0 || day < 1 || day > 31 || yr < 2020 || yr > 2099 || hh > 23 || mi > 59 || ss > 60) { slog("HTTPFB bad date"); return false; }
   time_t u = utcFromCivil(yr, mo + 1, day, hh, mi, ss);
-  if (u < 1700000000L) { slog("HTTPFB past date"); return false; }
-  *secOut = (uint32_t)u;
+  if ((int64_t)u < TIME_MIN_S) { slog("HTTPFB past date"); return false; }
+  *unixOut = (int64_t)u;
   return true;
 }
 
+// Sets the clock from the configured time server (ntpHost), then the fallback servers, then the HTTP Date header.
 void doNtp() {
   R.lastNtpTry = nowS();
   int64_t sys0 = nowMs(), mono0 = esp_timer_get_time();
-  static const char* SRV[4] = { "pool.ntp.org", "time.google.com", "time.cloudflare.com", "time.nist.gov" };
-  uint32_t sec = 0, frac = 0; bool ok = false, viaHttp = false;
-  for (uint8_t i = 0; i < 4 && !ok; i++) ok = ntpUdpOnce(SRV[i], &sec, &frac, 2500);
-  if (!ok && httpTimeFallback(&sec)) { frac = 0; ok = true; viaHttp = true; }
+  const char* SRV[4] = { ntpHost, NTP_FALLBACK_1, NTP_FALLBACK_2, NTP_FALLBACK_3 };
+  int64_t unixS = 0; uint32_t frac = 0; bool ok = false, viaHttp = false;
+  for (uint8_t i = 0; i < 4 && !ok; i++) {
+    bool dup = false;
+    for (uint8_t k = 0; k < i; k++) if (!strcasecmp(SRV[k], SRV[i])) dup = true;
+    if (!dup && SRV[i][0]) { ok = ntpUdpOnce(SRV[i], &unixS, &frac, 2500); if (ok) strlcpy(ntpLastSrc, SRV[i], sizeof ntpLastSrc); }
+  }
+  if (!ok && httpTimeFallback(&unixS)) { frac = 0; ok = true; viaHttp = true; strlcpy(ntpLastSrc, "http date", sizeof ntpLastSrc); }
   if (ok) {
     int64_t mono1 = esp_timer_get_time();
-    int64_t unixS = (int64_t)sec - 2208988800LL;              // NTP era → Unix epoch
-    // true time at the moment we received the answer (ms)
+    // true time at the moment the answer arrived (ms)
     int64_t trueMs = unixS * 1000 + ((int64_t)frac * 1000 >> 32);
     int64_t errMs = trueMs - (sys0 + (mono1 - mono0) / 1000);  // how far the clock was off
+    int64_t shiftS = errMs / 1000;
+    if (shiftS > INT32_MAX) shiftS = INT32_MAX; if (shiftS < INT32_MIN) shiftS = INT32_MIN;
+    shiftAdd((int32_t)shiftS);                                 // queued before the clock jumps, so no deadline is compared unshifted
     struct timeval tv;
     tv.tv_sec = (time_t)unixS;
     tv.tv_usec = (suseconds_t)(((int64_t)frac * 1000000 >> 32));
     settimeofday(&tv, nullptr);
     if (R.timeSynced) {
       float sleptS = R.sleepUsSinceSync / 1e6f;
-      if (!viaHttp && sleptS > 1800 && llabs(errMs) < 3600000) {
+      // The drift is learned only between two millisecond-resolution syncs.
+      if (!viaHttp && R.syncPrecise && sleptS > 1800 && llabs(errMs) < 3600000) {
         float resid = errMs / 1000.f / sleptS * 1e6f;
         R.ppm = constrain(R.ppm + 0.7f * resid, -60000.f, 60000.f);
-        slog("NTP err %lldms ppm %+.0f", (long long)errMs, R.ppm);
-      } else slog("NTP err %lldms", (long long)errMs);
-    } else slog("Time synced");
-    pendingShift += (int32_t)(errMs / 1000); shiftPending = true;
+        slog("NTP %s err %lldms ppm %+.0f", ntpLastSrc, (long long)errMs, R.ppm);
+      } else slog("NTP %s err %lldms", ntpLastSrc, (long long)errMs);
+    } else slog("Time synced (%s)", ntpLastSrc);
     R.sleepUsSinceSync = 0;
+    R.syncPrecise = !viaHttp;
     R.timeSynced = true; R.lastNtp = nowS();
   } else slog("NTP timeout");
 }
@@ -303,7 +322,7 @@ void netPortalLoop() {
 
 // ─── The task ───────────────────────────────────────────────────────────────
 void netTask(void*) {
-  if (!wifiSsid.length()) credsLoad();
+  if (!wifiSsid[0]) credsLoad();
   credsMigrate();
   for (;;) {
     bool portal = netPortalReq || netState == NET_PORTAL;
@@ -315,7 +334,9 @@ void netTask(void*) {
     }
     if (portal) { netPortalLoop(); vTaskDelay(pdMS_TO_TICKS(5)); continue; }
     if (WiFi.status() != WL_CONNECTED) {
-      if (netState == NET_FAIL && millis() - netFailAt < 60000) { netNeedNtp = netNeedWx = false; vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+      if (netState == NET_FAIL && millis() - netFailAt < 60000) {
+        if (netWxForced) { netToastMsg = "Wi-Fi not reachable"; netWxForced = false; }   // a forced fetch inside the 60 s back-off is answered, not dropped silently
+        netNtpForced = false; netNeedNtp = netNeedWx = false; vTaskDelay(pdMS_TO_TICKS(100)); continue; }
       servicesDown();
       if (!netConnect()) {
         netFailAt = millis(); netNeedNtp = netNeedWx = false;
@@ -326,9 +347,9 @@ void netTask(void*) {
       netState = NET_ONLINE;
     }
     if (netWantStay() && !servicesUp) servicesStart();       // bring the web panel up first: NTP/weather below block this task
-    bool defer = otaWindowOpen() && !netWxForced;             // while the panel is open keep it responsive: background lookups wait
+    bool defer = otaWindowOpen() && !netWxForced && !netNtpForced;             // while the panel is open keep it responsive: background lookups wait
     netBusy = true;
-    if (netNeedNtp && !defer) { doNtp(); netNeedNtp = false; }
+    if (netNeedNtp && !defer) { doNtp(); netNeedNtp = false; netNtpForced = false; }
     if (netNeedWx && !defer)  { fetchWeather(); netNeedWx = false; }
     netBusy = false;
     if (netWantStay()) { if (!servicesUp) servicesStart(); servicesLoop(); vTaskDelay(pdMS_TO_TICKS(4)); }
@@ -418,6 +439,7 @@ pre{font-size:11.5px;color:var(--mu);white-space:pre-wrap;margin:8px 0 0}
 )CSS";
 static const char WEB_JS[] = R"JS(
 const $=s=>document.querySelector(s);let tt;
+{const f0=window.fetch.bind(window);window.fetch=(u,o)=>f0(u,Object.assign({headers:{'X-Sulphon':'1'}},o||{}))}
 function toast(m,bad){const t=$('#t');t.textContent=m;t.className='s'+(bad?' e':'');clearTimeout(tt);tt=setTimeout(()=>t.className='',2200)}
 document.querySelectorAll('form[data-save]').forEach(f=>f.addEventListener('submit',e=>{e.preventDefault();
  const q=new URLSearchParams(new FormData(f));q.set('ajax',1);
@@ -468,7 +490,7 @@ void webRoot() {
   sc(String("<div><b>") + (w.valid && w.aqi >= 0 ? String(w.aqi) : String("--")) + "</b><span>air quality</span></div></div></section>");
   // ── live mirror
   sc(F("<section class=card><h2>Live screen</h2><p class=sub>What your clock is showing right now.</p>"
-       "<img id=lv src=/screen.bmp alt='clock screen' style='width:100%;aspect-ratio:5/4;border-radius:14px;image-rendering:pixelated;background:#000;display:block'>"
+       "<img id=lv src=/screen.bmp alt='clock screen' style='width:100%;aspect-ratio:" STR(NW) "/" STR(NH) ";border-radius:14px;image-rendering:pixelated;background:#000;display:block'>"
        "<div class=pre style='justify-content:center'><button data-a='/act?hold=-1' data-m='Previous page'>&#8592;</button><button data-a='/act?tap=1' data-m='Tap'>Tap</button>"
        "<button data-a='/act?tap=2' data-m='Double tap'>2x</button><button data-a='/act?tap=3' data-m='Triple tap'>3x</button>"
        "<button data-a='/act?hold=1' data-m='Next page'>&#8594;</button></div><p class=hint>The touch pad, from your phone.</p></section>"));
@@ -480,7 +502,7 @@ void webRoot() {
        "<button data-a='/act?test=1' data-m='Test alarm is ringing'>Test alarm</button></div></section>"));
   // ── doodle
   sc(F("<section class=card><h2>Draw on your clock</h2><p class=sub>Sketch something and it appears on the clock's screen for a minute.</p>"
-       "<canvas id=dc width=160 height=128 style='width:100%;aspect-ratio:5/4;background:#000;border-radius:14px;touch-action:none;image-rendering:pixelated;cursor:crosshair'></canvas>"
+       "<canvas id=dc width=160 height=128 style='width:100%;aspect-ratio:" STR(NW) "/" STR(NH) ";background:#000;border-radius:14px;touch-action:none;image-rendering:pixelated;cursor:crosshair'></canvas>"
        "<div class=pre id=dsw style='align-items:center'><button data-c='#ffffff' style='background:#fff;width:28px;height:28px;border-radius:50%;padding:0'></button>"
        "<button data-c='#00dcff' style='background:#00dcff;width:28px;height:28px;border-radius:50%;padding:0'></button>"
        "<button data-c='#ff5ca8' style='background:#ff5ca8;width:28px;height:28px;border-radius:50%;padding:0'></button>"
@@ -531,6 +553,17 @@ void webRoot() {
      "<p class=hint>Written like <b>IST-5:30</b> for India or <b>EST5EDT,M3.2.0,M11.1.0</b> for New York. Note the sign is flipped: UTC+5:30 is written -5:30.</p>"
      "<button class=gh id=tzdev>Use this device's time zone</button></details>"
      "<button class='btn pri'>Save location</button></form></section>");
+  // ── internet time
+  {
+    char when[40] = "never";
+    if (R.lastNtp) { time_t te = R.lastNtp; struct tm lt; localtime_r(&te, &lt); strftime(when, sizeof when, "%d %b %H:%M:%S", &lt); }
+    sc(String("<section class=card><h2>Internet time</h2><p class=sub>The clock takes its time from a Network Time Protocol (NTP) server. Last sync: <b>") + when + "</b>"
+       + (ntpLastSrc[0] ? String(" from <b>") + esc(ntpLastSrc) + "</b>" : String("")) + ".</p><form data-save action=/set>"
+       "<label class=l style='margin-top:0'>Time server</label><input type=text name=ntp maxlength=47 value=\"" + esc(ntpHost) + "\">"
+       "<p class=hint>Host name or IPv4 address. If it does not answer, the clock asks " NTP_FALLBACK_1 ", " NTP_FALLBACK_2 " and " NTP_FALLBACK_3 ".</p>"
+       "<button class='btn pri'>Save time server</button></form>"
+       "<div class=qa style='margin-top:10px'><button class=gh data-a='/act?ntp=1' data-m='Sync requested'>Sync now</button></div></section>");
+  }
   // ── timer & focus
   sc(String("<section class=card><h2>Timer &amp; focus</h2><p class=sub>Start a countdown now, or change your focus routine.</p><form data-save action=/set><div class=row2><div><label class=l style='margin-top:0'>Start a timer (minutes)</label><input type=number name=timer min=1 max=99 value=10></div><div></div></div><button class='btn pri' style='margin-top:12px'>Start timer</button></form>"
      "<form data-save action=/set style='margin-top:18px'><div class=row4><div><label class=l style='margin-top:0'>Focus</label><input type=number name=pw min=1 max=120 value=") + S.pomWork + "></div><div><label class=l style='margin-top:0'>Break</label><input type=number name=ps min=1 max=60 value=" + S.pomShort +
@@ -552,16 +585,30 @@ void webRoot() {
   sc(b); sc(WEB_JS); sc(F("</script></body></html>")); sc("");
 }
 
+// Requests that change state must carry the header the panel's own script adds. A page on another origin cannot
+// send it without a CORS preflight, which MiniServer refuses, so a foreign web page cannot drive the clock.
+bool webGuard() {
+  if (server.header("X-Sulphon") == "1") return true;
+  server.send(403, "text/plain", "forbidden");
+  return false;
+}
 void webSet() {
+  if (!webGuard()) return;
   webKeepAlive();
   for (int i = 0; i < ALARM_N; i++) {
     String k = String("a") + i; if (!server.hasArg(k)) continue;
-    Alarm& a = S.al[i]; String tv = server.arg(String("t") + i);
+    Alarm& a = S.al[i]; const Alarm was = a; String tv = server.arg(String("t") + i);
     if (tv.length() >= 5) { a.h = constrain(tv.substring(0, 2).toInt(), 0, 23); a.m = constrain(tv.substring(3, 5).toInt(), 0, 59); }
     a.on = server.arg(String("o") + i) == "1"; a.days = 0;
     if (server.hasArg(String("n") + i)) { String nm = server.arg(String("n") + i); nm.trim(); strncpy(alName[i], nm.c_str(), sizeof(alName[i]) - 1); alName[i][sizeof(alName[i]) - 1] = 0; }
     for (int d = 0; d < 7; d++) if (server.hasArg(String("d") + i + d)) a.days |= 1 << d;
-    R.alarmFired[i] = 0;
+    if (was.on != a.on || was.h != a.h || was.m != a.m || was.days != a.days) alarmRearm(i);   // an unchanged alarm keeps its "already rang" mark
+  }
+  if (server.hasArg("ntp")) {
+    String h = server.arg("ntp"); h.trim();
+    if (!h.length()) h = DEFAULT_NTP;
+    if (!ntpHostValid(h.c_str())) { server.send(400, "text/plain", "bad time server name"); return; }
+    if (strcmp(ntpHost, h.c_str())) { strlcpy(ntpHost, h.c_str(), sizeof ntpHost); netNtpForced = true; netNeedNtp = true; slog("Time server %s", ntpHost); }
   }
   if (server.hasArg("tone"))    S.tone = constrain(server.arg("tone").toInt(), 0, TONE_N - 1);
   if (server.hasArg("sunrise")) S.sunrise = server.arg("sunrise") == "1";
@@ -580,9 +627,12 @@ void webSet() {
   if (server.hasArg("pages"))   { uint16_t m = 1; for (int i = 1; i < P_COUNT; i++) if (server.hasArg(String("p") + i)) m |= 1 << i; S.pageMask = m; }
   if (server.hasArg("city"))    { strncpy(S.city, server.arg("city").c_str(), sizeof(S.city) - 1); S.city[sizeof(S.city) - 1] = 0; }
   if (server.hasArg("tz") && server.arg("tz").length()) { strncpy(S.tz, server.arg("tz").c_str(), sizeof(S.tz) - 1); S.tz[sizeof(S.tz) - 1] = 0; applyTZ(); }
-  if (server.hasArg("lat"))     { S.lat = constrain(server.arg("lat").toFloat(), -90.f, 90.f); S.lon = constrain(server.arg("lon").toFloat(), -180.f, 180.f); netNeedWx = true; }
+  if (server.hasArg("lat") && server.hasArg("lon")) {
+    float la = server.arg("lat").toFloat(), lo = server.arg("lon").toFloat();
+    if (isfinite(la) && isfinite(lo)) { S.lat = constrain(la, -90.f, 90.f); S.lon = constrain(lo, -180.f, 180.f); netNeedWx = true; }
+  }
   if (server.hasArg("timer"))   { R.tmrSet = constrain(server.arg("timer").toInt(), 1, 99) * 60; R.tmrRemain = R.tmrSet; R.tmrEnd = nowS() + R.tmrSet; R.tmrState = TS_RUN; }
-  if (server.hasArg("pw"))      { S.pomWork = constrain(server.arg("pw").toInt(), 1, 120); S.pomShort = constrain(server.arg("ps").toInt(), 1, 60); S.pomLong = constrain(server.arg("pl").toInt(), 1, 90); if (R.pomState == PS_IDLE) R.pomRemain = pomLen(R.pomPhase); }
+  if (server.hasArg("pw"))      { S.pomWork = constrain(server.arg("pw").toInt(), 1, 120); if (server.hasArg("ps")) S.pomShort = constrain(server.arg("ps").toInt(), 1, 60); if (server.hasArg("pl")) S.pomLong = constrain(server.arg("pl").toInt(), 1, 90); if (R.pomState == PS_IDLE) R.pomRemain = pomLen(R.pomPhase); }
   nightEvaluate(); applyTheme(); markSettings(); wakeRequest = true;
   if (server.hasArg("ajax")) { server.send(200, "text/plain", "ok"); return; }
   server.sendHeader("Location", "/"); server.send(303);
@@ -592,34 +642,40 @@ void webSetup() {
   server.on("/", webRoot);
   server.on("/set", webSet);
   server.on("/settime", []() {
-    uint32_t ep = server.arg("ep").toInt();
-    if (ep > 1700000000UL) {
-      int32_t d = (int32_t)(ep - nowS());
-      struct timeval tv = {(time_t)ep, 0}; settimeofday(&tv, nullptr);
-      pendingShift += d; shiftPending = true; R.timeSynced = true; R.lastNtp = ep; R.sleepUsSinceSync = 0;
-      slog("Time from phone (%+lds)", (long)d);
-    }
+    if (!webGuard()) return;
+    long long ep = atoll(server.arg("ep").c_str());
+    if (ep <= TIME_MIN_S || ep >= TIME_MAX_S) { server.send(400, "text/plain", "bad time"); return; }
+    int32_t d = (int32_t)(ep - (long long)nowS());
+    shiftAdd(d);
+    struct timeval tv = {(time_t)ep, 0}; settimeofday(&tv, nullptr);
+    R.timeSynced = true; R.syncPrecise = false; R.lastNtp = (uint32_t)ep; R.sleepUsSinceSync = 0;
+    strlcpy(ntpLastSrc, "phone", sizeof ntpLastSrc);
+    slog("Time from phone (%+lds)", (long)d);
     server.send(200, "text/plain", "ok");
   });
-  server.on("/find", []() { findRequest = true; server.send(200, "text/plain", "ok"); });
+  server.on("/find", []() { if (!webGuard()) return; findRequest = true; server.send(200, "text/plain", "ok"); });
   server.on("/screen.bmp", []() {                      // live mirror of the clock's screen (16-bit BMP, top-down)
     webKeepAlive();
     if (!spr.getPointer()) { server.send(503, "text/plain", "no frame"); return; }
-    static const uint8_t HDR[66] = {'B','M', 0x42,0xA0,0,0, 0,0,0,0, 66,0,0,0,  40,0,0,0, W,0,0,0, (uint8_t)(-H),0xFF,0xFF,0xFF, 1,0, 16,0, 3,0,0,0,
-                                    0,0xA0,0,0, 0x13,0x0B,0,0, 0x13,0x0B,0,0, 0,0,0,0, 0,0,0,0,  0x00,0xF8,0,0, 0xE0,0x07,0,0, 0x1F,0,0,0};
+    uint8_t HDR[66]; memset(HDR, 0, sizeof HDR);       // BITMAPINFOHEADER + three RGB565 bit masks
+    auto le32 = [&](int o, uint32_t v) { HDR[o] = v; HDR[o + 1] = v >> 8; HDR[o + 2] = v >> 16; HDR[o + 3] = v >> 24; };
+    const uint32_t pix = (uint32_t)FBW * FBH * 2;
+    HDR[0] = 'B'; HDR[1] = 'M'; le32(2, 66 + pix); le32(10, 66); le32(14, 40); le32(18, FBW); le32(22, (uint32_t)(-(int32_t)FBH));
+    HDR[26] = 1; HDR[28] = 16; le32(30, 3); le32(34, pix); le32(38, 2835); le32(42, 2835); le32(54, 0xF800); le32(58, 0x07E0); le32(62, 0x001F);
     server.setContentLength(CONTENT_LENGTH_UNKNOWN); server.send(200, "image/bmp", "");
     server.sendBytes(HDR, sizeof HDR);
-    static uint8_t row[W * 2 * 8];
-    for (int y = 0; y < H; y += 8) {                   // 8 rows per packet; the sprite stores pixels byte-swapped, BMP wants little-endian
+    static uint8_t row[FBW * 2 * 8];
+    for (int y = 0; y < FBH; y += 8) {                   // 8 rows per packet; the sprite stores pixels byte-swapped, BMP wants little-endian
       mirrorReady = false; mirrorRow = y; mirrorWant = true;   // the render loop copies these rows from its next finished frame
       for (int i = 0; i < 40 && !mirrorReady; i++) vTaskDelay(pdMS_TO_TICKS(5));
       mirrorWant = false;
-      const uint16_t* src = mirrorReady ? mirrorStrip : (uint16_t*)spr.getPointer() + y * W;   // no frames (screen asleep): read directly
-      for (int i = 0; i < W * 8; i++) { uint16_t v = src[i]; row[i * 2] = v >> 8; row[i * 2 + 1] = v & 0xFF; }
+      const uint16_t* src = mirrorReady ? mirrorStrip : (uint16_t*)spr.getPointer() + y * FBW;   // no frames (screen asleep): read directly
+      for (int i = 0; i < FBW * 8; i++) { uint16_t v = src[i]; row[i * 2] = v >> 8; row[i * 2 + 1] = v & 0xFF; }
       server.sendBytes(row, sizeof row);
     }
   });
   server.on("/doodle", []() {                          // p=0..3 (32 rows each), d=hex of 640 bytes, c=RGB565 colour
+    if (!webGuard()) return;
     webKeepAlive();
     int p = server.arg("p").toInt(); String d = server.arg("d");
     if (p < 0 || p > 3 || d.length() != 1280) { server.send(400, "text/plain", "bad"); return; }
@@ -632,7 +688,9 @@ void webSetup() {
     server.send(200, "text/plain", "ok");
   });
   server.on("/act", []() {
+    if (!webGuard()) return;
     if (server.hasArg("wx")) { netWxForced = true; netNeedWx = true; }
+    if (server.hasArg("ntp")) { netNtpForced = true; netNeedNtp = true; }
     if (server.hasArg("test")) testRingRequest = true;
     if (server.hasArg("close")) otaWindowUntil = 0;
     if (server.hasArg("tap")) { webTapReq = (int8_t)constrain(server.arg("tap").toInt(), 1, 3); wakeRequest = true; }   // remote touch pad

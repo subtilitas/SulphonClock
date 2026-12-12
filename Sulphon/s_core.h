@@ -80,6 +80,7 @@ struct Settings {
   char     tz[40], city[24], note[48];
 };
 Settings S;
+char ntpHost[48] = DEFAULT_NTP;                     // Internet time server, own NVS key ("ntp")
 char alName[ALARM_N][13] = {{0}};                    // alarm names, own NVS key so older saves stay valid
 
 const uint16_t TIMEOUTS[]    = {10, 20, 30, 60, 0};
@@ -119,7 +120,7 @@ struct Wx {
   uint32_t ep;
   uint8_t  cloud;                                      // cloud cover % (Window face)
 };
-#define RT_MAGIC 0x52544D0Fu
+#define RT_MAGIC 0x52544D10u
 struct Runtime {
   uint32_t magic;
   uint8_t  page;
@@ -144,6 +145,7 @@ struct Runtime {
   uint32_t bmAwake, bmLight, bmWifi;                     // time counters at the last model sample
   // clock drift learning (RTC slow clock during sleep)
   float    ppm; uint64_t sleepUsSinceSync; int64_t sleepStartUs; float driftFrac;
+  bool     syncPrecise;                                  // last sync came from an NTP reply (ms resolution), not HTTP Date / phone (1 s)
   // panel state for fast resume
   bool     panelAsleep, panelValid;
   // stats
@@ -178,10 +180,15 @@ void loadSettings() {
   }
   { extern bool devMute; devMute = prefs.getUChar("dmute", 0) == 1; }
   buddyOn = prefs.getUChar("buddy", 1) == 1;
+  { String h = prefs.getString("ntp", DEFAULT_NTP); h.trim(); strlcpy(ntpHost, h.length() ? h.c_str() : DEFAULT_NTP, sizeof ntpHost); }
   if (prefs.getUChar("pm2", 0) != 1) {                  // one-time: show the new Radar page (bit 15) on older saves
     S.pageMask |= 1u << 15; prefs.putBytes("cfg", &S, sizeof(S)); prefs.putUChar("pm2", 1);
   }
   if (S.deepIdx > 4) S.deepIdx = 4;
+  if (S.timeoutIdx > 4) S.timeoutIdx = 1;
+  if (!S.pomWork) S.pomWork = 25;
+  if (!S.pomShort) S.pomShort = 5;
+  if (!S.pomLong) S.pomLong = 15;
   if (S.theme >= THEME_N) S.theme = 0;
   if (S.face >= FACE_N) S.face = 0;
   if (S.bright > 4) S.bright = 3;
@@ -194,15 +201,39 @@ void loadSettings() {
   applyTheme();
 }
 void saveSettingsNow() {
+  settingsDirty = false;                                // cleared first: a change made during the writes stays pending
   prefs.putBytes("cfg", &S, sizeof(S));
   prefs.putBytes("aln", alName, sizeof(alName));
   prefs.putFloat("rate", R.rate);
   prefs.putFloat("ppm", R.ppm);
-  settingsDirty = false;
+  if (prefs.getString("ntp", DEFAULT_NTP) != ntpHost) prefs.putString("ntp", ntpHost);
+}
+// Host name check for the time server setting: letters, digits, '.', '-', ':' (IPv6 literals are not resolved), 1..47 chars.
+bool ntpHostValid(const char* h) {
+  size_t n = strlen(h);
+  if (n < 1 || n >= sizeof ntpHost) return false;
+  for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)h[i]) && h[i] != '.' && h[i] != '-') return false;
+  return true;
 }
 
 // ─── Time helpers ───────────────────────────────────────────────────────────
 static inline uint32_t nowS() { return (uint32_t)time(nullptr); }
+// ISO 8601 week number (1..53): weeks start on Monday, week 1 holds the first Thursday of the year.
+static inline int isoWeek(const struct tm& t) {
+  int wd = (t.tm_wday + 6) % 7;                              // Monday = 0
+  int w = (t.tm_yday - wd + 10) / 7;
+  int y = t.tm_year + 1900;
+  auto leap = [](int yr) { return (yr % 4 == 0 && yr % 100 != 0) || yr % 400 == 0; };
+  if (w < 1) {                                               // belongs to the last week of the previous year
+    int pd = 365 + (leap(y - 1) ? 1 : 0);
+    return (t.tm_yday + pd - wd + 10) / 7;
+  }
+  if (w == 53) {                                             // week 53 exists only if 31 Dec is a Thursday or later
+    int dec31wd = (wd + (364 + (leap(y) ? 1 : 0) - t.tm_yday)) % 7;
+    if (dec31wd < 3) return 1;
+  }
+  return w;
+}
 static int64_t nowMs() { struct timeval tv; gettimeofday(&tv, nullptr); return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000; }
 static void localNow(struct tm& t) { time_t n = time(nullptr); localtime_r(&n, &t); }
 static void applyTZ() { setenv("TZ", S.tz, 1); tzset(); }
@@ -226,9 +257,14 @@ static float easeInOut(float t) { t = constrain(t, 0.f, 1.f); return t < .5f ? 4
 static void upcase(char* s) { for (; *s; s++) *s = toupper((unsigned char)*s); }
 
 // Clock jumps (NTP / phone sync) shift every absolute deadline with them
+// (written by the network task, applied by the main loop).
 volatile int32_t pendingShift = 0; volatile bool shiftPending = false;
+portMUX_TYPE shiftMux = portMUX_INITIALIZER_UNLOCKED;
+void shiftAdd(int32_t d) { portENTER_CRITICAL(&shiftMux); pendingShift += d; shiftPending = true; portEXIT_CRITICAL(&shiftMux); }
 void applyShift() {
+  portENTER_CRITICAL(&shiftMux);
   int32_t d = pendingShift; pendingShift = 0; shiftPending = false;
+  portEXIT_CRITICAL(&shiftMux);
   if (!d) return;
   if (R.pomEnd) R.pomEnd += d;
   if (R.tmrEnd) R.tmrEnd += d;

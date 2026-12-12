@@ -3,9 +3,7 @@
    s_gfx.h — render engine primitives: full-frame sprite, viewport-relative
    drawing, anti-aliased shapes, icons, animated weather, moon, particles
    ═══════════════════════════════════════════════════════════════════════════ */
-TFT_eSPI tft;
-TFT_eSprite spr(&tft);
-bool spriteOk = false;
+bool spriteOk = false;                 // tft and spr live in s_canvas.h
 
 uint8_t page = P_CLOCK, prevPage = P_CLOCK;
 bool autoRepArm = false;             // arm the loop's one-shot display repair on cold boots
@@ -117,27 +115,27 @@ void drawLogo(int x, int y, uint8_t alpha) {
 uint16_t* prevFrame = nullptr; bool prevValid = false; uint32_t lastFullPush = 0;
 // Live mirror (web panel): the web task asks, and the render loop copies the frame it just finished, so the image never tears
 // It goes in 8-row strips (a 40 KB copy does not fit next to Wi-Fi): each strip comes from a finished frame.
-uint16_t mirrorStrip[W * 8]; volatile int mirrorRow = 0; volatile bool mirrorWant = false, mirrorReady = false;
-static inline void mirrorService() { if (mirrorWant && spr.getPointer()) { memcpy(mirrorStrip, (uint16_t*)spr.getPointer() + mirrorRow * W, sizeof mirrorStrip); mirrorReady = true; mirrorWant = false; } }
+uint16_t mirrorStrip[FBW * 8]; volatile int mirrorRow = 0; volatile bool mirrorWant = false, mirrorReady = false;
+static inline void mirrorService() { if (mirrorWant && spr.getPointer()) { memcpy(mirrorStrip, (uint16_t*)spr.getPointer() + mirrorRow * FBW, sizeof mirrorStrip); mirrorReady = true; mirrorWant = false; } }
 void frameInvalidate() { prevValid = false; }                 // panel was re-initialised / woken: next push is a full one
 void pushFrame() {
   mirrorService();
   uint16_t* cur = (uint16_t*)spr.getPointer();
   if (!cur) { spr.pushSprite(0, 0); return; }
-  if (!prevFrame) prevFrame = (uint16_t*)malloc(W * H * sizeof(uint16_t));
+  if (!prevFrame) prevFrame = (uint16_t*)malloc(FBW * FBH * sizeof(uint16_t));
   uint32_t n = millis();
   if (!prevFrame || !prevValid || n - lastFullPush > 5000) {   // full push (first frame, after re-init, and every 5 s as a self-heal)
     spr.pushSprite(0, 0);
-    if (prevFrame) { memcpy(prevFrame, cur, W * H * sizeof(uint16_t)); prevValid = true; }
+    if (prevFrame) { memcpy(prevFrame, cur, FBW * FBH * sizeof(uint16_t)); prevValid = true; }
     lastFullPush = n; return;
   }
   bool oldSwap = tft.getSwapBytes(); tft.setSwapBytes(false);
   tft.startWrite();
-  for (int y = 0; y < H; y++) {
-    uint16_t* a = cur + y * W; uint16_t* b = prevFrame + y * W;
-    int x0 = 0; while (x0 < W && a[x0] == b[x0]) x0++;
-    if (x0 == W) continue;
-    int x1 = W - 1; while (a[x1] == b[x1]) x1--;
+  for (int y = 0; y < FBH; y++) {
+    uint16_t* a = cur + y * FBW; uint16_t* b = prevFrame + y * FBW;
+    int x0 = 0; while (x0 < FBW && a[x0] == b[x0]) x0++;
+    if (x0 == FBW) continue;
+    int x1 = FBW - 1; while (a[x1] == b[x1]) x1--;
     tft.pushImage(x0, y, x1 - x0 + 1, 1, a + x0);
     memcpy(b + x0, a + x0, (x1 - x0 + 1) * sizeof(uint16_t));
   }
