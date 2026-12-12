@@ -199,6 +199,16 @@ Line coverage of `Sulphon/` under the host test suite: **78 %** (18 files).
 The simulator does not cover: radio behaviour, the Wi-Fi task's timing, real sleep currents, audio output, and the
 display and touch controllers' electrical behaviour.
 
+## Documentation
+
+`docs/wiki/` holds the documentation sources. The Docs workflow adds simulator screenshots of every page and face and
+publishes the result to the repository's GitHub wiki and, as HTML, to its GitHub Pages site.
+
+```bash
+tools/wiki.sh out/wiki                  # assemble the pages and screenshots
+tools/site.py out/wiki out/site         # render HTML; needs the Python package "markdown"
+```
+
 ## Limits
 
 - ES3C28P: not run on hardware. Untested on the real board: display colour inversion and rotation, touch axis

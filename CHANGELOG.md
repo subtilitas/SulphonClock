@@ -23,6 +23,7 @@ State of verification:
 - Host simulator `sim/`, test suite, `tools/test.sh`, `tools/coverage.py`, `tools/screenshots.sh`.
 - `tools/setup-arduino.sh`, `tools/build.sh` (application image and merged image per board).
 - GitHub Actions: CI, wiki publishing, release on tags.
+- `tools/site.py` and a GitHub Pages deployment in the Docs workflow: the wiki pages rendered as HTML.
 
 ### Changed
 

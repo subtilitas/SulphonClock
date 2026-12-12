@@ -1,7 +1,8 @@
 # Sulphon OS
 
-Firmware for an ESP32 desk clock. Original work by Ishaan (Sulphon). The pages of this wiki are generated from
-`docs/wiki/` in the repository; edits made in the wiki are overwritten by the next push to `main`.
+Firmware for an ESP32 desk clock. Original work by Ishaan (Sulphon). These pages are generated from
+`docs/wiki/` in the repository and published to the GitHub wiki and to GitHub Pages. Edits made in the wiki are
+overwritten by the next push to `main`.
 
 | Page | Content |
 |---|---|
