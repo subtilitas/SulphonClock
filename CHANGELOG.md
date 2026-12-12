@@ -4,6 +4,10 @@ This file is the running record of the project. Dates are ISO 8601.
 
 ## Unreleased
 
+## 13.1.0 - 2026-12-12
+
+Based on Sulphon OS 13.0 by Ishaan. `FW_VERSION` is `13.1`.
+
 State of verification:
 
 - Firmware builds for both boards with `arduino-cli`, core 2.0.12, `--warnings all`.

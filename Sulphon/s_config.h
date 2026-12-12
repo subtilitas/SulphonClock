@@ -128,4 +128,4 @@
 #define FAST_DISPLAY_RESUME  0   // 0 = full panel init after deep sleep (fast resume left a white screen)
 
 #define SERIAL_CONSOLE       1     // type "help" in the Serial Monitor @115200
-#define FW_VERSION          "13.0"
+#define FW_VERSION          "13.1"

@@ -1,6 +1,7 @@
 name: Release
 
 # A tag v* builds both firmware images, runs the tests and publishes a GitHub release with the images and checksums.
+# The release is published as a pre-release. Promotion to a full release is a manual step after a test on hardware.
 
 on:
   push:
@@ -46,7 +47,7 @@ jobs:
             echo "- \`*-full.bin\`: flash offset 0x0 (bootloader, partition table, application)."
             echo "- \`*-app.bin\`: flash offset 0x10000 (application only, settings stay)."
             echo "- Built with \`OTA_PASSWORD\` = \`change-me\`."
-            echo "- The ES3C28P image is not run on hardware."
+            echo "- Neither image is run on hardware."
             echo
             echo "Changes: see CHANGELOG.md."
           } > notes.md
@@ -58,4 +59,4 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Sulphon OS $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Sulphon OS $GITHUB_REF_NAME" --notes-file notes.md --verify-tag --prerelease
