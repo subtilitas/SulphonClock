@@ -26,10 +26,10 @@ def measure():
     lines = {}                                   # file -> {line: hit}
     for board in BOARDS:
         build = os.path.join("build", board + "-cov")
-        for f in ("main.gcda",):
-            p = os.path.join(SIM, build, f)
-            if os.path.exists(p):
-                os.remove(p)                     # counters accumulate across runs
+        bdir = os.path.join(SIM, build)
+        for f in (os.listdir(bdir) if os.path.isdir(bdir) else []):
+            if f.endswith(".gcda"):
+                os.remove(os.path.join(bdir, f)) # counters accumulate across runs and go stale after a rebuild
         run(["make", "-s", "-j4", "BOARD=" + board, "COVERAGE=1", "BUILD=" + build], cwd=SIM)
         run([os.path.join(build, "sulphon-sim"), "test"], cwd=SIM, stdout=subprocess.DEVNULL)
         out = run(["gcov", "--json-format", "--stdout", "main.gcda"], cwd=os.path.join(SIM, build),
